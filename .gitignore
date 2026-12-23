@@ -13,3 +13,6 @@ local.properties
 factions_dump.json
 app/build/
 build/
+ashportpass_blueprint.txt
+ashportpass_blueprint_backups/
+log

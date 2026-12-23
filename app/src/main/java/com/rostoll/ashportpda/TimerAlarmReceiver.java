@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class TimerAlarmReceiver extends BroadcastReceiver {
@@ -18,10 +19,13 @@ public class TimerAlarmReceiver extends BroadcastReceiver {
     public static final String ACTION_BACKGROUND_HEARTBEAT = "com.rostoll.ashportpda.ACTION_BACKGROUND_HEARTBEAT";
     public static final String ACTION_LIVE_PROGRESS_TICK = "com.rostoll.ashportpda.ACTION_LIVE_PROGRESS_TICK";
 
+    private static final ExecutorService HEADLESS_EXECUTOR = Executors.newSingleThreadExecutor();
+
     @Override
     public void onReceive(Context context, Intent intent) {
         if (intent == null) return;
         String action = intent.getAction();
+        if (action == null) return;
 
         if (ACTION_LIVE_PROGRESS_TICK.equals(action)) {
             ApiTimerManager.refreshCachedLiveNotifications(context.getApplicationContext());
@@ -32,13 +36,17 @@ public class TimerAlarmReceiver extends BroadcastReceiver {
                 || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
                 || ACTION_BACKGROUND_HEARTBEAT.equals(action)) {
             final PendingResult pendingResult = goAsync();
-            Executors.newSingleThreadExecutor().execute(() -> {
+            HEADLESS_EXECUTOR.execute(() -> {
                 try {
                     ApiTimerManager.performHeadlessSync(context.getApplicationContext());
                 } finally {
                     pendingResult.finish();
                 }
             });
+            return;
+        }
+
+        if (!ACTION_TIMER_ALARM.equals(action)) {
             return;
         }
 
@@ -63,7 +71,7 @@ public class TimerAlarmReceiver extends BroadcastReceiver {
                     "Ashport Completion Alerts",
                     NotificationManager.IMPORTANCE_HIGH
             );
-            channel.setDescription("Vibrating alerts when bars, cooldowns, or travel finish");
+            channel.setDescription("Vibrating alerts when bars, cooldowns, heists, or travel finish");
             channel.enableVibration(true);
             channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
             nm.createNotificationChannel(channel);

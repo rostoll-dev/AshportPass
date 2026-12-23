@@ -22,6 +22,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -65,12 +66,17 @@ public class ApiTimerManager {
     public static final String PREFS_CACHE = "AshportPDA_TimersCache";
     private static final int HEARTBEAT_ALARM_ID = 9999;
     private static final int PROGRESS_TICK_ALARM_ID = 9998;
+    private static final int NO_HEIST_NOTIF_ID = 113;
     private static final long HEARTBEAT_INTERVAL_MS = 5L * 60L * 1000L;
     private static final long PROGRESS_TICK_INTERVAL_MS = 60L * 1000L;
+    private static final long NO_HEIST_COOLDOWN_MS = 12L * 60L * 60L * 1000L;
+    private static final String PREF_NOTIFY_NO_HEIST = "notify_no_heist";
+    private static final String PREF_LAST_NO_HEIST_MS = "last_no_heist_notif_ms";
 
     private static final String[][] TIMER_CONFIGS = {
             {"108", "notify_travel",  "live_travel",  "true",  "✈️ Flight / Travel"},
             {"109", "notify_status",  "live_status",  "true",  "🏥 Hospital / Jail"},
+            {"112", "notify_heist",   "live_heist",   "true",  "🎯 Faction Heist"},
             {"105", "notify_drug",    "live_drug",    "true",  "💊 Drug Cooldown"},
             {"106", "notify_booster", "live_booster", "false", "🚀 Booster Cooldown"},
             {"107", "notify_medical", "live_medical", "false", "🩹 Medical Cooldown"},
@@ -95,20 +101,33 @@ public class ApiTimerManager {
             case 109: return R.drawable.ic_stat_status;
             case 110: return R.drawable.ic_stat_course;
             case 111: return R.drawable.ic_stat_bank;
+            case 112:
+            case 113: return R.drawable.ic_stat_heist;
             default:  return R.drawable.ic_stat_travel;
         }
     }
 
     private static class DynamicTargetView {
+        final TextView leftTv;
+        final String fullLeftText;
         final TextView rightTv;
+        final ProgressBar progressBar;
+        final int barMax;
         final long targetMs;
         final String activePrefix;
         final String readyText;
         final String activeColor;
         final String readyColor;
 
-        DynamicTargetView(TextView rightTv, long targetMs, String activePrefix, String readyText, String activeColor, String readyColor) {
+        DynamicTargetView(TextView leftTv, String fullLeftText, TextView rightTv,
+                          ProgressBar progressBar, int barMax,
+                          long targetMs, String activePrefix, String readyText,
+                          String activeColor, String readyColor) {
+            this.leftTv = leftTv;
+            this.fullLeftText = fullLeftText;
             this.rightTv = rightTv;
+            this.progressBar = progressBar;
+            this.barMax = barMax;
             this.targetMs = targetMs;
             this.activePrefix = activePrefix;
             this.readyText = readyText;
@@ -168,6 +187,20 @@ public class ApiTimerManager {
             if (cachedTimers != null) lastTimersJson = new JSONObject(cachedTimers);
             if (cachedKey != null) lastKeyInfoJson = new JSONObject(cachedKey);
         } catch (Exception ignored) {}
+    }
+
+    private void clearCachedTimerDataOnly() {
+        SharedPreferences.Editor ed = prefs.edit()
+                .remove("cached_timers")
+                .remove("cached_key_info")
+                .remove("server_offset_ms")
+                .remove("last_fetch_local_ms")
+                .remove(PREF_LAST_NO_HEIST_MS);
+        for (int id = 101; id <= 113; id++) {
+            ed.remove("scheduled_target_" + id);
+            ed.remove("start_server_ms_" + id);
+        }
+        ed.apply();
     }
 
     public void startTicker() {
@@ -351,7 +384,7 @@ public class ApiTimerManager {
                         keyStore.clearApiKey();
                         lastTimersJson = null;
                         lastKeyInfoJson = null;
-                        prefs.edit().clear().apply();
+                        clearCachedTimerDataOnly();
                         cancelAllNotificationsAndAlarms(activity);
                         updateHeaderStatus();
                         renderTimersContent();
@@ -366,7 +399,7 @@ public class ApiTimerManager {
                     keyStore.clearApiKey();
                     lastTimersJson = null;
                     lastKeyInfoJson = null;
-                    prefs.edit().clear().apply();
+                    clearCachedTimerDataOnly();
                     cancelAllNotificationsAndAlarms(activity);
                     updateHeaderStatus();
                     renderTimersContent();
@@ -392,7 +425,7 @@ public class ApiTimerManager {
         scroll.addView(layout);
 
         TextView legend = new TextView(activity);
-        legend.setText("Choose per timer:\n• ⏱ Live: Pins a permanent full-size notification with its custom status icon.\n• 🔔 Alert: Vibrates & notifies you when the timer hits 00:00.");
+        legend.setText("Choose per timer:\n• ⏱ Live: Pins a permanent full-size notification with its custom status icon.\n• 🔔 Alert: Vibrates & notifies you when the timer hits 00:00.\n• 🎯 Faction Heist runs during planning only.");
         legend.setTextColor(Color.parseColor("#90a4ae"));
         legend.setTextSize(12f);
         legend.setPadding(0, 0, 0, dp(10));
@@ -472,6 +505,41 @@ public class ApiTimerManager {
 
             layout.addView(row);
         }
+
+        // Divider + opt-in alert-only reminder for No Heist Enrolled (max once every 12h)
+        View div = new View(activity);
+        div.setBackgroundColor(Color.parseColor("#29465b"));
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        divLp.topMargin = dp(8);
+        divLp.bottomMargin = dp(8);
+        layout.addView(div, divLp);
+
+        LinearLayout noHeistRow = new LinearLayout(activity);
+        noHeistRow.setOrientation(LinearLayout.HORIZONTAL);
+        noHeistRow.setGravity(Gravity.CENTER_VERTICAL);
+        noHeistRow.setPadding(0, dp(4), 0, dp(4));
+
+        TextView nhLbl = new TextView(activity);
+        nhLbl.setText("⚠️ No Heist Enrolled (12h)");
+        nhLbl.setTextColor(Color.parseColor("#ffd54f"));
+        nhLbl.setTextSize(13f);
+        noHeistRow.addView(nhLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView nhDash = new TextView(activity);
+        nhDash.setText("—");
+        nhDash.setTextColor(Color.parseColor("#607d8b"));
+        nhDash.setGravity(Gravity.CENTER);
+        noHeistRow.addView(nhDash, new LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout nhAlertWrap = new LinearLayout(activity);
+        nhAlertWrap.setGravity(Gravity.CENTER);
+        Switch nhSw = new Switch(activity);
+        nhSw.setChecked(prefs.getBoolean(PREF_NOTIFY_NO_HEIST, false));
+        nhSw.setOnCheckedChangeListener((b, checked) -> prefs.edit().putBoolean(PREF_NOTIFY_NO_HEIST, checked).apply());
+        nhAlertWrap.addView(nhSw);
+        noHeistRow.addView(nhAlertWrap, new LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        layout.addView(noHeistRow);
 
         new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("🔔 Promoted Live Updates & Alerts")
@@ -626,6 +694,12 @@ public class ApiTimerManager {
             } else {
                 dtv.rightTv.setText(dtv.readyText);
                 dtv.rightTv.setTextColor(Color.parseColor(dtv.readyColor));
+                if (dtv.progressBar != null && dtv.barMax > 0) {
+                    dtv.progressBar.setProgress(dtv.barMax);
+                }
+                if (dtv.leftTv != null && dtv.fullLeftText != null) {
+                    dtv.leftTv.setText(dtv.fullLeftText);
+                }
             }
         }
     }
@@ -708,6 +782,26 @@ public class ApiTimerManager {
         lp.bottomMargin = dp(12);
         timersCard.setLayoutParams(lp);
 
+        // Faction Heist (3 states: Not Enrolled, Recruiting, Planning)
+        JSONArray heistsArr = lastTimersJson.optJSONArray("heists");
+        JSONObject activeHeist = (heistsArr != null && heistsArr.length() > 0) ? heistsArr.optJSONObject(0) : null;
+        if (activeHeist == null) {
+            timersCard.addView(makeRowText("🎯 Faction Heist", "NOT ENROLLED", "#ffb74d"));
+        } else {
+            String hName = activeHeist.optString("name", "Faction Heist");
+            String hStatus = activeHeist.optString("status", "recruiting");
+            String hRole = activeHeist.isNull("role") ? "" : activeHeist.optString("role", "");
+            String hLabel = "🎯 " + hName + (!hRole.isEmpty() ? " (" + hRole + ")" : "");
+            long hReadyAt = activeHeist.isNull("readyAt") ? 0L : activeHeist.optLong("readyAt", 0L);
+
+            if ("planning".equalsIgnoreCase(hStatus) && hReadyAt > 0L) {
+                timersCard.addView(makeDynamicRowText(hLabel, hReadyAt, nowMs,
+                        "", "READY", "#ffb74d", "#69f0ae"));
+            } else {
+                timersCard.addView(makeRowText(hLabel, "RECRUITING", "#ffd54f"));
+            }
+        }
+
         JSONObject cds = lastTimersJson.optJSONObject("cooldowns");
         long drugAt = cds != null ? cds.optLong("drug", 0L) : 0L;
         long boosterAt = cds != null ? cds.optLong("booster", 0L) : 0L;
@@ -759,6 +853,8 @@ public class ApiTimerManager {
         int val = barObj.optInt("value", 0);
         int max = Math.max(1, barObj.optInt("max", 100));
         long fullAt = barObj.optLong("fullAt", 0L);
+        boolean isAlreadyFull = fullAt <= nowMs;
+        int displayVal = isAlreadyFull ? Math.max(val, max) : val;
 
         LinearLayout wrap = new LinearLayout(activity);
         wrap.setOrientation(LinearLayout.VERTICAL);
@@ -767,14 +863,16 @@ public class ApiTimerManager {
         wLp.bottomMargin = dp(8);
         wrap.setLayoutParams(wLp);
 
-        wrap.addView(makeDynamicRowText(label + "  (" + val + "/" + max + ")", fullAt, nowMs,
-                "Full in ", "FULL", "#b0bec5", colorHex));
-
         ProgressBar pb = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
         pb.setMax(max);
-        pb.setProgress(Math.min(val, max));
+        pb.setProgress(Math.min(displayVal, max));
         pb.setProgressTintList(ColorStateList.valueOf(Color.parseColor(colorHex)));
         pb.setProgressBackgroundTintList(ColorStateList.valueOf(Color.parseColor("#263c4f")));
+
+        String currentLeft = label + "  (" + displayVal + "/" + max + ")";
+        String fullLeft = label + "  (" + Math.max(val, max) + "/" + max + ")";
+        wrap.addView(makeDynamicBarRowText(currentLeft, fullLeft, pb, max, fullAt, nowMs,
+                "Full in ", "FULL", "#b0bec5", colorHex));
         wrap.addView(pb, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8)));
 
         parent.addView(wrap);
@@ -787,6 +885,14 @@ public class ApiTimerManager {
     private View makeDynamicRowText(String left, long targetMs, long nowMs,
                                     String activePrefix, String readyText,
                                     String activeColorHex, String readyColorHex) {
+        return makeDynamicBarRowText(left, null, null, 0, targetMs, nowMs,
+                activePrefix, readyText, activeColorHex, readyColorHex);
+    }
+
+    private View makeDynamicBarRowText(String left, String fullLeft, ProgressBar pb, int barMax,
+                                       long targetMs, long nowMs,
+                                       String activePrefix, String readyText,
+                                       String activeColorHex, String readyColorHex) {
         boolean isActive = targetMs > nowMs;
         String initialRight = isActive ? (activePrefix + formatDuration(targetMs - nowMs)) : readyText;
         String initialColor = isActive ? activeColorHex : readyColorHex;
@@ -808,7 +914,8 @@ public class ApiTimerManager {
         rTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         row.addView(rTv);
 
-        dynamicTargets.add(new DynamicTargetView(rTv, targetMs, activePrefix, readyText, activeColorHex, readyColorHex));
+        dynamicTargets.add(new DynamicTargetView(
+                lTv, fullLeft, rTv, pb, barMax, targetMs, activePrefix, readyText, activeColorHex, readyColorHex));
         return row;
     }
 
@@ -929,7 +1036,95 @@ public class ApiTimerManager {
                 "🏦 Bank Deposit Matured", "Your Ashport bank investment is ready to collect!",
                 "Bank Investment Active", "Accruing compound interest until maturity.", "#ffd54f");
 
+        // Faction Heist (planning phase only for 112/1112; 12h reminder for 113 when not enrolled)
+        JSONArray heistsArr = t.optJSONArray("heists");
+        JSONObject activeHeist = (heistsArr != null && heistsArr.length() > 0) ? heistsArr.optJSONObject(0) : null;
+        boolean isPlanningHeist = activeHeist != null
+                && "planning".equalsIgnoreCase(activeHeist.optString("status", ""));
+        long heistReadyAt = (isPlanningHeist && !activeHeist.isNull("readyAt"))
+                ? activeHeist.optLong("readyAt", 0L) : 0L;
+        String heistName = activeHeist != null ? activeHeist.optString("name", "Faction Heist") : "Faction Heist";
+        String heistRole = (activeHeist != null && !activeHeist.isNull("role"))
+                ? activeHeist.optString("role", "") : "";
+        String heistLiveSub = !heistRole.isEmpty()
+                ? "Role: " + heistRole + " • Planning in progress"
+                : "Heist planning in progress.";
+
+        anyLiveActive |= handleTimerEntryStatic(context, prefs, 112, "notify_heist", "live_heist", true,
+                heistReadyAt, 0L, nowServer,
+                "🎯 Heist Ready!", heistName + " planning is complete and ready to launch!",
+                "Heist: " + heistName, heistLiveSub, "#f2851d");
+
+        handleNoHeistReminderStatic(context, prefs, activeHeist != null);
+
         scheduleProgressTickAlarm(context, anyLiveActive);
+    }
+
+    private static void handleNoHeistReminderStatic(Context context, SharedPreferences prefs, boolean isEnrolled) {
+        NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return;
+
+        boolean remindEnabled = prefs.getBoolean(PREF_NOTIFY_NO_HEIST, false);
+
+        if (isEnrolled) {
+            nm.cancel(NO_HEIST_NOTIF_ID);
+            if (prefs.contains(PREF_LAST_NO_HEIST_MS)) {
+                prefs.edit().remove(PREF_LAST_NO_HEIST_MS).apply();
+            }
+            return;
+        }
+
+        if (!remindEnabled) {
+            nm.cancel(NO_HEIST_NOTIF_ID);
+            return;
+        }
+
+        long nowLocal = System.currentTimeMillis();
+        long lastNotifMs = prefs.getLong(PREF_LAST_NO_HEIST_MS, 0L);
+        if (nowLocal - lastNotifMs < NO_HEIST_COOLDOWN_MS) {
+            return;
+        }
+
+        prefs.edit().putLong(PREF_LAST_NO_HEIST_MS, nowLocal).apply();
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel channel = new NotificationChannel(
+                    TimerAlarmReceiver.CHANNEL_ID,
+                    "Ashport Completion Alerts",
+                    NotificationManager.IMPORTANCE_HIGH
+            );
+            channel.setDescription("Vibrating alerts when bars, cooldowns, heists, or travel finish");
+            channel.enableVibration(true);
+            channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            nm.createNotificationChannel(channel);
+        }
+
+        Intent launchIntent = new Intent(Intent.ACTION_VIEW, Uri.parse("https://ashport.net/faction?tab=heists"));
+        launchIntent.setClass(context, MainActivity.class);
+        launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent contentIntent = PendingIntent.getActivity(
+                context,
+                NO_HEIST_NOTIF_ID,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(context, TimerAlarmReceiver.CHANNEL_ID)
+                : new Notification.Builder(context);
+
+        builder.setSmallIcon(getIconResForTimer(NO_HEIST_NOTIF_ID))
+                .setContentTitle("⚠️ No Heist Enrolled")
+                .setContentText("You are not currently enrolled in a faction heist. Tap to open Heists.")
+                .setContentIntent(contentIntent)
+                .setAutoCancel(true);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            builder.setCategory(Notification.CATEGORY_REMINDER)
+                   .setVisibility(Notification.VISIBILITY_PUBLIC);
+        }
+
+        nm.notify(NO_HEIST_NOTIF_ID, builder.build());
     }
 
     private static boolean handleTimerEntryStatic(Context context, SharedPreferences prefs, int notifId,
@@ -1020,7 +1215,7 @@ public class ApiTimerManager {
             }
             NotificationChannel liveChannel = new NotificationChannel(
                     TimerAlarmReceiver.LIVE_CHANNEL_ID,
-                    "Travel Live Updates",
+                    "Ashport Live Updates",
                     NotificationManager.IMPORTANCE_DEFAULT
             );
             liveChannel.setDescription("Promoted ongoing live updates");
@@ -1302,7 +1497,7 @@ public class ApiTimerManager {
             am.cancel(hbPi);
             scheduleProgressTickAlarm(context, false);
 
-            for (int id = 101; id <= 111; id++) {
+            for (int id = 101; id <= 113; id++) {
                 Intent tIntent = new Intent(context, TimerAlarmReceiver.class);
                 tIntent.setAction(TimerAlarmReceiver.ACTION_TIMER_ALARM);
                 PendingIntent tPi = PendingIntent.getBroadcast(context, id, tIntent,

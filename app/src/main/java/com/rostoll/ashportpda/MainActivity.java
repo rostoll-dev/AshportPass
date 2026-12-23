@@ -13,6 +13,7 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.verify.domain.DomainVerificationManager;
 import android.content.pm.verify.domain.DomainVerificationUserState;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -28,6 +29,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -47,6 +49,7 @@ import androidx.webkit.ScriptHandler;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -57,15 +60,18 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
 public class MainActivity extends Activity {
     private static final String DEFAULT_URL = "https://ashport.net";
     private static final int REQ_POST_NOTIFICATIONS = 2001;
+    private static final int REQ_FILE_CHOOSER = 2002;
 
     private static class BrowserTab {
         WebView webView;
+        GmBridge gmBridge;
         String title = "Ashport";
         String url = DEFAULT_URL;
         int zoom = 100;
@@ -96,6 +102,7 @@ public class MainActivity extends Activity {
     private ApiTimerManager apiTimerManager;
     private AutoUpdater autoUpdater;
     private String cachedPolyfill = "";
+    private ValueCallback<Uri[]> filePathCallback;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -130,13 +137,54 @@ public class MainActivity extends Activity {
             );
         }
 
-        String initialUrl = extractUrlFromIntent(getIntent());
+        String initialUrl = normalizeAshportUrl(extractUrlFromIntent(getIntent()));
         createNewTab(initialUrl != null ? initialUrl : DEFAULT_URL, true);
         showBrowser();
 
         startOnboardingFlow();
-        autoUpdater.checkForUpdatesIfDue();
-        if (scriptManager != null) scriptManager.checkForScriptUpdatesIfDue();
+    }
+
+    private String normalizeAshportUrl(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return null;
+        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+            trimmed = "https://" + trimmed;
+        }
+        try {
+            Uri uri = Uri.parse(trimmed);
+            String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.US) : "";
+            if (host.equals("ashport.net") || host.endsWith(".ashport.net")) {
+                if ("http".equalsIgnoreCase(uri.getScheme())) {
+                    return uri.buildUpon().scheme("https").build().toString();
+                }
+                return uri.toString();
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private void openUrlSafely(BrowserTab targetTab, String rawUrl, boolean newTab) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return;
+        String ashportUrl = normalizeAshportUrl(rawUrl);
+        if (ashportUrl != null) {
+            if (newTab || targetTab == null) {
+                createNewTab(ashportUrl, true);
+            } else {
+                if (targetTab.gmBridge != null) targetTab.gmBridge.setCurrentUrl(ashportUrl);
+                targetTab.webView.loadUrl(ashportUrl);
+            }
+        } else {
+            String ext = rawUrl.trim();
+            if (!ext.startsWith("http://") && !ext.startsWith("https://")) {
+                ext = "https://" + ext;
+            }
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(ext)));
+            } catch (Exception e) {
+                Toast.makeText(this, "Could not open external URL", Toast.LENGTH_SHORT).show();
+            }
+        }
     }
 
     private void startOnboardingFlow() {
@@ -161,6 +209,74 @@ public class MainActivity extends Activity {
         if (requestCode == REQ_POST_NOTIFICATIONS) {
             checkAndPromptLinkHandling(false);
         }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_FILE_CHOOSER) {
+            if (filePathCallback == null) return;
+            Uri[] results = null;
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                ClipData clipData = data.getClipData();
+                if (clipData != null && clipData.getItemCount() > 0) {
+                    results = new Uri[clipData.getItemCount()];
+                    for (int i = 0; i < clipData.getItemCount(); i++) {
+                        results[i] = clipData.getItemAt(i).getUri();
+                    }
+                } else {
+                    results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+                    if (results == null && data.getData() != null) {
+                        results = new Uri[]{ data.getData() };
+                    }
+                }
+            }
+            filePathCallback.onReceiveValue(results);
+            filePathCallback = null;
+        }
+    }
+
+    private Intent buildFilePickerIntent(WebChromeClient.FileChooserParams params) {
+        Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+
+        List<String> validMimes = new ArrayList<>();
+        boolean allImages = true;
+        if (params != null && params.getAcceptTypes() != null) {
+            for (String raw : params.getAcceptTypes()) {
+                if (raw == null) continue;
+                for (String part : raw.split(",")) {
+                    String t = part.trim().toLowerCase(Locale.US);
+                    if (t.isEmpty()) continue;
+                    if (t.startsWith(".")) {
+                        if (t.equals(".jpg") || t.equals(".jpeg")) t = "image/jpeg";
+                        else if (t.equals(".png")) t = "image/png";
+                        else if (t.equals(".webp")) t = "image/webp";
+                        else if (t.equals(".gif")) t = "image/gif";
+                        else continue;
+                    }
+                    if (t.contains("/")) {
+                        if (!validMimes.contains(t)) validMimes.add(t);
+                        if (!t.startsWith("image/")) allImages = false;
+                    }
+                }
+            }
+        }
+
+        if (validMimes.isEmpty()) {
+            intent.setType("*/*");
+        } else if (validMimes.size() == 1) {
+            intent.setType(validMimes.get(0));
+        } else {
+            intent.setType(allImages ? "image/*" : "*/*");
+            intent.putExtra(Intent.EXTRA_MIME_TYPES, validMimes.toArray(new String[0]));
+        }
+
+        if (params != null && params.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        }
+        return intent;
     }
 
     private boolean isAshportLinkHandlingEnabled() {
@@ -337,11 +453,7 @@ public class MainActivity extends Activity {
                 "#234156",
                 v -> shortcutManager.showBrowseShortcutsDialog((url, newTab) -> {
                     showBrowser();
-                    if (newTab || getActiveTab() == null) {
-                        createNewTab(url, true);
-                    } else {
-                        getActiveTab().webView.loadUrl(url);
-                    }
+                    openUrlSafely(getActiveTab(), url, newTab);
                 })
         ));
 
@@ -583,7 +695,7 @@ public class MainActivity extends Activity {
         urlRow.setLayoutParams(urlRowLp);
 
         EditText urlInput = new EditText(this);
-        urlInput.setHint("Browse URL");
+        urlInput.setHint("Browse URL (ashport.net)");
         urlInput.setTextColor(Color.WHITE);
         urlInput.setHintTextColor(Color.parseColor("#aaaaaa"));
         urlInput.setSingleLine(true);
@@ -605,12 +717,9 @@ public class MainActivity extends Activity {
         goBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(44)));
         goBtn.setOnClickListener(v -> {
             String raw = urlInput.getText().toString().trim();
-            if (!raw.isEmpty() && active != null) {
-                if (!raw.startsWith("http://") && !raw.startsWith("https://")) {
-                    raw = "https://" + raw;
-                }
+            if (!raw.isEmpty()) {
                 dialog.dismiss();
-                active.webView.loadUrl(raw);
+                openUrlSafely(active, raw, false);
             }
         });
         urlRow.addView(goBtn);
@@ -618,7 +727,7 @@ public class MainActivity extends Activity {
 
         panel.addView(makeModalActionButton("🏠   Ashport Home", v -> {
             dialog.dismiss();
-            if (active != null) active.webView.loadUrl(DEFAULT_URL);
+            openUrlSafely(active, DEFAULT_URL, false);
         }));
 
         panel.addView(makeModalActionButton("📋   Copy URL", v -> {
@@ -632,13 +741,8 @@ public class MainActivity extends Activity {
 
         panel.addView(makeModalActionButton("♡   Browse shortcuts", v -> {
             dialog.dismiss();
-            shortcutManager.showBrowseShortcutsDialog((targetUrl, newTab) -> {
-                if (newTab || active == null) {
-                    createNewTab(targetUrl, true);
-                } else {
-                    active.webView.loadUrl(targetUrl);
-                }
-            });
+            shortcutManager.showBrowseShortcutsDialog((targetUrl, newTab) ->
+                    openUrlSafely(active, targetUrl, newTab));
         }));
 
         panel.addView(makeModalActionButton("♡+  Save as shortcut", v -> {
@@ -753,9 +857,13 @@ public class MainActivity extends Activity {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
+    @SuppressWarnings("deprecation")
     private void createNewTab(String url, boolean switchToIt) {
+        String safeUrl = normalizeAshportUrl(url);
+        if (safeUrl == null) safeUrl = DEFAULT_URL;
+
         final BrowserTab tab = new BrowserTab();
-        tab.url = url;
+        tab.url = safeUrl;
         WebView wv = new WebView(this);
         tab.webView = wv;
 
@@ -771,9 +879,22 @@ public class MainActivity extends Activity {
         s.setUseWideViewPort(true);
         s.setBuiltInZoomControls(true);
         s.setDisplayZoomControls(false);
-        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        s.setAllowContentAccess(true);
+        s.setAllowFileAccess(false);
+        s.setAllowFileAccessFromFileURLs(false);
+        s.setAllowUniversalAccessFromFileURLs(false);
+        s.setGeolocationEnabled(false);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+
+        String defaultUa = s.getUserAgentString();
+        if (defaultUa != null) {
+            String cleanUa = defaultUa.replace("; wv)", ")").replace("Version/4.0 ", "");
+            s.setUserAgentString(cleanUa);
+        }
 
         GmBridge gmBridge = new GmBridge(this, wv);
+        gmBridge.setCurrentUrl(safeUrl);
+        tab.gmBridge = gmBridge;
         wv.addJavascriptInterface(gmBridge, "AndroidGMBridge");
         wv.addJavascriptInterface(gmBridge, "AshportPass");
         attachScriptsToTab(tab);
@@ -788,14 +909,45 @@ public class MainActivity extends Activity {
                     updateBarsUI();
                 }
             }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> callback,
+                                             WebChromeClient.FileChooserParams fileChooserParams) {
+                if (filePathCallback != null) {
+                    filePathCallback.onReceiveValue(null);
+                    filePathCallback = null;
+                }
+
+                if (normalizeAshportUrl(webView.getUrl()) == null) {
+                    return false;
+                }
+
+                Intent pickerIntent = buildFilePickerIntent(fileChooserParams);
+                filePathCallback = callback;
+                try {
+                    startActivityForResult(Intent.createChooser(pickerIntent, "Select file"), REQ_FILE_CHOOSER);
+                    return true;
+                } catch (Exception e) {
+                    filePathCallback = null;
+                    Toast.makeText(MainActivity.this, "Could not open file picker", Toast.LENGTH_SHORT).show();
+                    return false;
+                }
+            }
         });
 
         wv.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
-                String host = uri.getHost() != null ? uri.getHost().toLowerCase() : "";
+                String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.US) : "";
                 if (host.equals("ashport.net") || host.endsWith(".ashport.net")) {
+                    if ("http".equalsIgnoreCase(uri.getScheme())) {
+                        String upgraded = uri.buildUpon().scheme("https").build().toString();
+                        gmBridge.setCurrentUrl(upgraded);
+                        view.loadUrl(upgraded);
+                        return true;
+                    }
                     return false;
                 } else {
                     try {
@@ -806,9 +958,24 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onPageStarted(WebView view, String startedUrl, Bitmap favicon) {
+                super.onPageStarted(view, startedUrl, favicon);
+                tab.url = startedUrl;
+                gmBridge.setCurrentUrl(startedUrl);
+            }
+
+            @Override
+            public void doUpdateVisitedHistory(WebView view, String visitedUrl, boolean isReload) {
+                super.doUpdateVisitedHistory(view, visitedUrl, isReload);
+                tab.url = visitedUrl;
+                gmBridge.setCurrentUrl(visitedUrl);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String loadedUrl) {
                 super.onPageFinished(view, loadedUrl);
                 tab.url = loadedUrl;
+                gmBridge.setCurrentUrl(loadedUrl);
                 if (apiTimerManager != null) apiTimerManager.syncIfNeededOnActivity(45000L);
                 updateBarsUI();
             }
@@ -819,7 +986,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         tabs.add(tab);
 
-        wv.loadUrl(url);
+        wv.loadUrl(safeUrl);
 
         if (switchToIt || activeTabIndex == -1) {
             switchToTab(tabs.size() - 1);
@@ -840,7 +1007,7 @@ public class MainActivity extends Activity {
     private void closeTab(int index) {
         if (index < 0 || index >= tabs.size()) return;
         if (tabs.size() == 1) {
-            tabs.get(0).webView.loadUrl(DEFAULT_URL);
+            openUrlSafely(tabs.get(0), DEFAULT_URL, false);
             return;
         }
         BrowserTab removed = tabs.remove(index);
@@ -954,9 +1121,7 @@ public class MainActivity extends Activity {
 
         Set<String> allowedOrigins = new HashSet<>(Arrays.asList(
                 "https://ashport.net",
-                "https://*.ashport.net",
-                "http://ashport.net",
-                "http://*.ashport.net"
+                "https://*.ashport.net"
         ));
 
         if (!cachedPolyfill.isEmpty()) {
@@ -967,8 +1132,16 @@ public class MainActivity extends Activity {
             boolean isDocStart = "document-start".equalsIgnoreCase(script.runAt) ||
                     (script.code.contains("@run-at") && script.code.contains("document-start"));
 
-            String regexStr = globToJsRegex(script.matchPattern);
-            String matchGuard = "if (!(new RegExp(" + JSONObject.quote(regexStr) + ", 'i').test(window.location.href))) return;\n";
+            JSONArray regexArray = new JSONArray();
+            if (script.matchPatterns != null && !script.matchPatterns.isEmpty()) {
+                for (String pat : script.matchPatterns) {
+                    regexArray.put(globToJsRegex(pat));
+                }
+            } else {
+                regexArray.put(globToJsRegex(script.matchPattern));
+            }
+            String matchGuard = "if (!(" + regexArray.toString() +
+                    ".some(function(p){ return new RegExp(p, 'i').test(window.location.href); }))) return;\n";
 
             String safeName = JSONObject.quote(script.name != null ? script.name : "Userscript");
             String catchBlock = "catch (e) { console.error('[AshportPass Script Error]', " + safeName + ", e); " +
@@ -1049,12 +1222,7 @@ public class MainActivity extends Activity {
         String targetUrl = extractUrlFromIntent(intent);
         if (targetUrl != null) {
             showBrowser();
-            BrowserTab active = getActiveTab();
-            if (active != null) {
-                active.webView.loadUrl(targetUrl);
-            } else {
-                createNewTab(targetUrl, true);
-            }
+            openUrlSafely(getActiveTab(), targetUrl, false);
         }
     }
 
@@ -1075,6 +1243,15 @@ public class MainActivity extends Activity {
         apiTimerManager.stopTicker();
         apiTimerManager.syncIfNeededOnActivity(10000L);
         CookieManager.getInstance().flush();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (filePathCallback != null) {
+            filePathCallback.onReceiveValue(null);
+            filePathCallback = null;
+        }
+        super.onDestroy();
     }
 
     private String extractUrlFromIntent(Intent intent) {
@@ -1124,8 +1301,7 @@ public class MainActivity extends Activity {
             if (savedUrl.isEmpty()) {
                 Toast.makeText(this, "Long-press to save current page to Bookmark " + slot, Toast.LENGTH_SHORT).show();
             } else {
-                BrowserTab active = getActiveTab();
-                if (active != null) active.webView.loadUrl(savedUrl);
+                openUrlSafely(getActiveTab(), savedUrl, false);
             }
         });
         btn.setOnLongClickListener(v -> {

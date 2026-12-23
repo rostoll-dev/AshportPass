@@ -29,9 +29,13 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -42,8 +46,25 @@ public class ScriptManager {
         public String description;
         public String runAt;
         public String matchPattern;
+        public List<String> matchPatterns = new ArrayList<>();
         public String code;
         public boolean enabled;
+    }
+
+    private static class PendingUpdate {
+        final String scriptId;
+        final String scriptName;
+        final String localVersion;
+        final String remoteVersion;
+        final String downloadUrl;
+
+        PendingUpdate(String scriptId, String scriptName, String localVersion, String remoteVersion, String downloadUrl) {
+            this.scriptId = scriptId;
+            this.scriptName = scriptName;
+            this.localVersion = localVersion;
+            this.remoteVersion = remoteVersion;
+            this.downloadUrl = downloadUrl;
+        }
     }
 
     public interface OnScriptsChangedListener {
@@ -53,9 +74,13 @@ public class ScriptManager {
     private final Activity activity;
     private final SharedPreferences prefs;
     private static final String KEY_LAST_UPDATE_CHECK = "last_script_update_check_ms";
+    private static final String KEY_PENDING_UPDATES = "pending_updates_json";
     private static final long UPDATE_CHECK_INTERVAL_MS = 12L * 60L * 60L * 1000L;
 
     private final OnScriptsChangedListener listener;
+    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean isCheckingUpdates = new AtomicBoolean(false);
+    private final AtomicBoolean isInstallingUpdates = new AtomicBoolean(false);
 
     public ScriptManager(Activity activity, OnScriptsChangedListener listener) {
         this.activity = activity;
@@ -100,24 +125,55 @@ public class ScriptManager {
         String name = extractMeta(code, "name", fallbackName);
         String desc = extractMeta(code, "description", "Custom Ashport userscript");
         String runAt = extractMeta(code, "run-at", "document-end");
-        String match = extractMeta(code, "match", extractMeta(code, "include", "*://*.ashport.net/*"));
+        List<String> matches = extractMatchPatterns(code);
+        JSONArray matchesArr = new JSONArray();
+        for (String m : matches) matchesArr.put(m);
+
         return new JSONObject()
                 .put("id", id)
                 .put("name", name)
                 .put("description", desc)
                 .put("runAt", runAt)
-                .put("match", match)
+                .put("match", matches.get(0))
+                .put("matches", matchesArr)
                 .put("code", code)
                 .put("enabled", enabled);
     }
 
     private String extractMeta(String code, String key, String fallback) {
-        Pattern p = Pattern.compile("@" + key + "\\s+(.+)");
+        Pattern p = Pattern.compile("(?m)^\\s*//\\s*@" + Pattern.quote(key) + "\\s+(.+)$");
         Matcher m = p.matcher(code);
         if (m.find() && m.group(1) != null) {
             return m.group(1).trim();
         }
         return fallback;
+    }
+
+    private List<String> extractMetaAll(String code, String key) {
+        List<String> out = new ArrayList<>();
+        Pattern p = Pattern.compile("(?m)^\\s*//\\s*@" + Pattern.quote(key) + "\\s+(.+)$");
+        Matcher m = p.matcher(code);
+        while (m.find()) {
+            String val = m.group(1);
+            if (val != null) {
+                String trimmed = val.trim();
+                if (!trimmed.isEmpty() && !out.contains(trimmed)) {
+                    out.add(trimmed);
+                }
+            }
+        }
+        return out;
+    }
+
+    private List<String> extractMatchPatterns(String code) {
+        List<String> patterns = extractMetaAll(code, "match");
+        for (String inc : extractMetaAll(code, "include")) {
+            if (!patterns.contains(inc)) patterns.add(inc);
+        }
+        if (patterns.isEmpty()) {
+            patterns.add("*://*.ashport.net/*");
+        }
+        return patterns;
     }
 
     private JSONArray getScriptsJson() {
@@ -133,6 +189,40 @@ public class ScriptManager {
         if (listener != null) listener.onScriptsChanged();
     }
 
+    private JSONObject getPendingUpdatesJson() {
+        try {
+            return new JSONObject(prefs.getString(KEY_PENDING_UPDATES, "{}"));
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    private void savePendingUpdatesJson(JSONObject obj) {
+        prefs.edit().putString(KEY_PENDING_UPDATES, obj.toString()).apply();
+    }
+
+    private void clearPendingUpdate(String scriptId) {
+        if (scriptId == null) return;
+        JSONObject pending = getPendingUpdatesJson();
+        if (pending.has(scriptId)) {
+            pending.remove(scriptId);
+            savePendingUpdatesJson(pending);
+        }
+    }
+
+    private PendingUpdate getPendingForScript(UserScript script, JSONObject pendingJson) {
+        if (script == null || pendingJson == null || !pendingJson.has(script.id)) return null;
+        JSONObject p = pendingJson.optJSONObject(script.id);
+        if (p == null) return null;
+        String remoteVer = p.optString("version", "").trim();
+        String url = p.optString("url", "").trim();
+        String localVer = extractMeta(script.code, "version", "");
+        if (remoteVer.isEmpty() || url.isEmpty() || !isNewerVersion(remoteVer, localVer)) {
+            return null;
+        }
+        return new PendingUpdate(script.id, script.name, localVer, remoteVer, url);
+    }
+
     public List<UserScript> getAllScripts() {
         List<UserScript> list = new ArrayList<>();
         JSONArray arr = getScriptsJson();
@@ -145,7 +235,20 @@ public class ScriptManager {
             s.description = o.optString("description", "");
             s.runAt = o.optString("runAt", "document-end");
             s.code = o.optString("code", "");
-            s.matchPattern = o.optString("match", extractMeta(s.code, "match", "*"));
+
+            List<String> patterns = new ArrayList<>();
+            JSONArray mArr = o.optJSONArray("matches");
+            if (mArr != null && mArr.length() > 0) {
+                for (int j = 0; j < mArr.length(); j++) {
+                    String pat = mArr.optString(j, "").trim();
+                    if (!pat.isEmpty() && !patterns.contains(pat)) patterns.add(pat);
+                }
+            }
+            if (patterns.isEmpty()) {
+                patterns = extractMatchPatterns(s.code);
+            }
+            s.matchPatterns = patterns;
+            s.matchPattern = patterns.isEmpty() ? "*" : patterns.get(0);
             s.enabled = o.optBoolean("enabled", true);
             list.add(s);
         }
@@ -198,15 +301,24 @@ public class ScriptManager {
         listContainer.setOrientation(LinearLayout.VERTICAL);
         listContainer.setPadding(pad, dp(4), pad, pad);
 
+        Button updateAllBtn = makeButton("⬆ Update All", "#2e7d32");
+        LinearLayout.LayoutParams updateAllLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(38));
+        updateAllLp.setMargins(pad, 0, pad, dp(8));
+        updateAllBtn.setLayoutParams(updateAllLp);
+        updateAllBtn.setVisibility(View.GONE);
+
+        Runnable refreshAction = () -> refreshListUI(listContainer, updateAllBtn);
+
         Button addCodeBtn = makeButton("＋ Paste .user.js", "#f2851d");
         LinearLayout.LayoutParams lpLeft = new LinearLayout.LayoutParams(0, dp(42), 1f);
         lpLeft.rightMargin = dp(8);
         addCodeBtn.setLayoutParams(lpLeft);
-        addCodeBtn.setOnClickListener(v -> showEditorDialog(null, () -> refreshListUI(listContainer)));
+        addCodeBtn.setOnClickListener(v -> showEditorDialog(null, refreshAction));
 
         Button addUrlBtn = makeButton("⬇ Install via URL", "#5c7c8e");
         addUrlBtn.setLayoutParams(new LinearLayout.LayoutParams(0, dp(42), 1f));
-        addUrlBtn.setOnClickListener(v -> showInstallUrlDialog(() -> refreshListUI(listContainer)));
+        addUrlBtn.setOnClickListener(v -> showInstallUrlDialog(refreshAction));
 
         actions.addView(addCodeBtn);
         actions.addView(addUrlBtn);
@@ -219,24 +331,29 @@ public class ScriptManager {
         checkUpdatesBtn.setLayoutParams(updateLp);
         checkUpdatesBtn.setOnClickListener(v -> {
             Toast.makeText(activity, "Checking for script updates...", Toast.LENGTH_SHORT).show();
-            checkForScriptUpdates(true, () -> refreshListUI(listContainer));
+            checkForScriptUpdates(true, refreshAction);
         });
         root.addView(checkUpdatesBtn);
+        root.addView(updateAllBtn);
 
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(listContainer);
         root.addView(scroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        refreshListUI(listContainer);
+        refreshListUI(listContainer, updateAllBtn);
         dialog.show();
-        checkForScriptUpdates(false, () -> refreshListUI(listContainer));
     }
 
-    private void refreshListUI(LinearLayout container) {
+    private void refreshListUI(LinearLayout container, Button updateAllBtn) {
         container.removeAllViews();
         List<UserScript> scripts = getAllScripts();
+        JSONObject pendingJson = getPendingUpdatesJson();
+        List<PendingUpdate> allPending = new ArrayList<>();
+        Runnable refreshAction = () -> refreshListUI(container, updateAllBtn);
+
         if (scripts.isEmpty()) {
+            if (updateAllBtn != null) updateAllBtn.setVisibility(View.GONE);
             TextView empty = new TextView(activity);
             empty.setText("No userscripts installed. Tap '＋ Paste .user.js' or '⬇ Install via URL' above.");
             empty.setTextColor(Color.parseColor("#90a4ae"));
@@ -246,11 +363,16 @@ public class ScriptManager {
         }
 
         for (UserScript script : scripts) {
+            PendingUpdate pending = getPendingForScript(script, pendingJson);
+            if (pending != null) {
+                allPending.add(pending);
+            }
+
             LinearLayout card = new LinearLayout(activity);
             card.setOrientation(LinearLayout.VERTICAL);
             GradientDrawable cardBg = new GradientDrawable();
             cardBg.setColor(Color.parseColor("#152a3a"));
-            cardBg.setStroke(dp(1), Color.parseColor("#29465b"));
+            cardBg.setStroke(dp(pending != null ? 2 : 1), Color.parseColor(pending != null ? "#f2851d" : "#29465b"));
             cardBg.setCornerRadius(dp(8));
             card.setBackground(cardBg);
             int pad = dp(12);
@@ -283,8 +405,31 @@ public class ScriptManager {
             metaTv.setText(verTag + "@run-at " + script.runAt + (script.description.isEmpty() ? "" : " • " + script.description));
             metaTv.setTextColor(Color.parseColor("#90a4ae"));
             metaTv.setTextSize(12f);
-            metaTv.setPadding(0, dp(4), 0, dp(10));
+            metaTv.setPadding(0, dp(4), 0, dp(pending != null ? 6 : 10));
             card.addView(metaTv);
+
+            if (pending != null) {
+                TextView badgeTv = new TextView(activity);
+                String fromVer = pending.localVersion.isEmpty() ? "" : "v" + pending.localVersion + " → ";
+                badgeTv.setText("⬆ Update available: " + fromVer + "v" + pending.remoteVersion);
+                badgeTv.setTextColor(Color.parseColor("#ffd54f"));
+                badgeTv.setTextSize(12f);
+                badgeTv.setTypeface(Typeface.DEFAULT_BOLD);
+                badgeTv.setPadding(0, 0, 0, dp(8));
+                card.addView(badgeTv);
+
+                Button updateOneBtn = makeButton("⬇ Update to v" + pending.remoteVersion, "#2e7d32");
+                LinearLayout.LayoutParams upLp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, dp(36));
+                upLp.bottomMargin = dp(8);
+                updateOneBtn.setLayoutParams(upLp);
+                updateOneBtn.setOnClickListener(v -> {
+                    List<PendingUpdate> single = new ArrayList<>();
+                    single.add(pending);
+                    showUpdatesConfirmDialog(single, refreshAction);
+                });
+                card.addView(updateOneBtn);
+            }
 
             LinearLayout btnRow = new LinearLayout(activity);
             btnRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -293,13 +438,13 @@ public class ScriptManager {
             LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
             editLp.rightMargin = dp(8);
             editBtn.setLayoutParams(editLp);
-            editBtn.setOnClickListener(v -> showEditorDialog(script, () -> refreshListUI(container)));
+            editBtn.setOnClickListener(v -> showEditorDialog(script, refreshAction));
 
             Button delBtn = makeButton("🗑 Delete", "#6a2c2c");
             delBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(100), dp(36)));
             delBtn.setOnClickListener(v -> {
                 deleteScript(script.id);
-                refreshListUI(container);
+                refreshListUI(container, updateAllBtn);
             });
 
             btnRow.addView(editBtn);
@@ -308,6 +453,137 @@ public class ScriptManager {
 
             container.addView(card);
         }
+
+        if (updateAllBtn != null) {
+            if (allPending.size() >= 2) {
+                updateAllBtn.setText("⬆ Update All Available (" + allPending.size() + ")");
+                updateAllBtn.setVisibility(View.VISIBLE);
+                updateAllBtn.setOnClickListener(v -> showUpdatesConfirmDialog(allPending, refreshAction));
+            } else {
+                updateAllBtn.setVisibility(View.GONE);
+            }
+        }
+    }
+
+    private void showUpdatesConfirmDialog(List<PendingUpdate> updates, Runnable onInstalled) {
+        if (updates == null || updates.isEmpty()) return;
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+
+        StringBuilder msg = new StringBuilder();
+        if (updates.size() == 1) {
+            PendingUpdate u = updates.get(0);
+            String verJump = u.localVersion.isEmpty()
+                    ? "v" + u.remoteVersion
+                    : "v" + u.localVersion + " → v" + u.remoteVersion;
+            msg.append("Update this userscript?\n\n• ")
+               .append(u.scriptName)
+               .append(" (")
+               .append(verJump)
+               .append(")");
+        } else {
+            msg.append("Updates are available for ")
+               .append(updates.size())
+               .append(" userscripts:\n\n");
+            for (PendingUpdate u : updates) {
+                String verJump = u.localVersion.isEmpty()
+                        ? "v" + u.remoteVersion
+                        : "v" + u.localVersion + " → v" + u.remoteVersion;
+                msg.append("• ")
+                   .append(u.scriptName)
+                   .append(" (")
+                   .append(verJump)
+                   .append(")\n");
+            }
+            msg.append("\nConfirm to download and install these updates, or tap Later to review them individually in User Scripts Manager.");
+        }
+
+        String positiveLabel = updates.size() == 1 ? "Confirm Update" : "Confirm & Update All";
+
+        new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("📜 Userscript Update Available")
+                .setMessage(msg.toString().trim())
+                .setPositiveButton(positiveLabel, (d, w) -> installConfirmedUpdates(updates, onInstalled))
+                .setNegativeButton("Later", null)
+                .show();
+    }
+
+    private void installConfirmedUpdates(List<PendingUpdate> updates, Runnable onInstalled) {
+        if (updates == null || updates.isEmpty()) return;
+        if (!isInstallingUpdates.compareAndSet(false, true)) {
+            Toast.makeText(activity, "Already installing script updates...", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        Toast.makeText(activity,
+                updates.size() == 1 ? "Downloading script update..." : "Downloading " + updates.size() + " script updates...",
+                Toast.LENGTH_SHORT).show();
+
+        executor.execute(() -> {
+            Map<String, String> downloadedCodes = new HashMap<>();
+            int failed = 0;
+
+            try {
+                for (PendingUpdate item : updates) {
+                    String newCode = httpGetText(item.downloadUrl);
+                    if (newCode != null && newCode.contains("==UserScript==")) {
+                        downloadedCodes.put(item.scriptId, newCode);
+                    } else {
+                        failed++;
+                    }
+                }
+
+                final int finalFailed = failed;
+                activity.runOnUiThread(() -> {
+                    try {
+                        int applied = 0;
+                        if (!downloadedCodes.isEmpty()) {
+                            JSONArray arr = getScriptsJson();
+                            JSONObject pending = getPendingUpdatesJson();
+                            for (int i = 0; i < arr.length(); i++) {
+                                JSONObject o = arr.optJSONObject(i);
+                                if (o == null) continue;
+                                String id = o.optString("id", "");
+                                if (downloadedCodes.containsKey(id)) {
+                                    String code = downloadedCodes.get(id);
+                                    String name = o.optString("name", "Script");
+                                    boolean enabled = o.optBoolean("enabled", true);
+                                    arr.put(i, createScriptJson(id, name, code, enabled));
+                                    pending.remove(id);
+                                    applied++;
+                                }
+                            }
+                            savePendingUpdatesJson(pending);
+                            if (applied > 0) {
+                                saveScriptsJson(arr);
+                            }
+                        }
+
+                        if (onInstalled != null) onInstalled.run();
+
+                        if (applied > 0 && finalFailed == 0) {
+                            String okMsg = applied == 1
+                                    ? "1 userscript updated (reload page to apply)"
+                                    : applied + " userscripts updated (reload page to apply)";
+                            Toast.makeText(activity, okMsg, Toast.LENGTH_LONG).show();
+                        } else if (applied > 0) {
+                            Toast.makeText(activity,
+                                    applied + " updated, " + finalFailed + " failed (reload page to apply)",
+                                    Toast.LENGTH_LONG).show();
+                        } else {
+                            Toast.makeText(activity, "Script update download failed", Toast.LENGTH_LONG).show();
+                        }
+                    } catch (Exception e) {
+                        Toast.makeText(activity, "Failed to apply script update", Toast.LENGTH_LONG).show();
+                    } finally {
+                        isInstallingUpdates.set(false);
+                    }
+                });
+            } catch (Exception e) {
+                isInstallingUpdates.set(false);
+                activity.runOnUiThread(() ->
+                        Toast.makeText(activity, "Script update failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        });
     }
 
     private void showEditorDialog(UserScript existing, Runnable onDone) {
@@ -369,11 +645,17 @@ public class ScriptManager {
                     String urlStr = urlInput.getText().toString().trim();
                     if (urlStr.isEmpty()) return;
                     Toast.makeText(activity, "Fetching script...", Toast.LENGTH_SHORT).show();
-                    Executors.newSingleThreadExecutor().execute(() -> {
+                    executor.execute(() -> {
+                        HttpURLConnection conn = null;
                         try {
-                            HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                            conn = (HttpURLConnection) new URL(urlStr).openConnection();
                             conn.setConnectTimeout(12000);
                             conn.setReadTimeout(12000);
+                            conn.setInstanceFollowRedirects(true);
+                            int codeHttp = conn.getResponseCode();
+                            if (codeHttp < 200 || codeHttp >= 300) {
+                                throw new Exception("HTTP " + codeHttp);
+                            }
                             StringBuilder sb = new StringBuilder();
                             try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
                                 String line;
@@ -388,6 +670,8 @@ public class ScriptManager {
                         } catch (Exception e) {
                             activity.runOnUiThread(() ->
                                     Toast.makeText(activity, "Download failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                        } finally {
+                            if (conn != null) conn.disconnect();
                         }
                     });
                 })
@@ -409,6 +693,7 @@ public class ScriptManager {
                         break;
                     }
                 }
+                clearPendingUpdate(existingId);
             }
             saveScriptsJson(arr);
         } catch (Exception ignored) {}
@@ -437,6 +722,7 @@ public class ScriptManager {
                 updated.put(o);
             }
         }
+        clearPendingUpdate(id);
         saveScriptsJson(updated);
     }
 
@@ -461,16 +747,26 @@ public class ScriptManager {
         }
     }
 
-    public void checkForScriptUpdates(boolean showNoUpdateToast, Runnable onUpdated) {
-        Executors.newSingleThreadExecutor().execute(() -> {
+    public void checkForScriptUpdates(boolean showNoUpdateToast, Runnable onChecked) {
+        if (!isCheckingUpdates.compareAndSet(false, true)) {
+            if (showNoUpdateToast) {
+                Toast.makeText(activity, "Already checking for script updates...", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+        executor.execute(() -> {
             try {
                 JSONArray arr = getScriptsJson();
-                int updatedCount = 0;
+                JSONObject prevPending = getPendingUpdatesJson();
+                JSONObject nextPending = new JSONObject();
+                List<PendingUpdate> available = new ArrayList<>();
 
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject o = arr.optJSONObject(i);
                     if (o == null) continue;
 
+                    String id = o.optString("id", "");
+                    String name = o.optString("name", "Script");
                     String localCode = o.optString("code", "");
                     String localVer = extractMeta(localCode, "version", "");
                     String updateUrl = extractMeta(localCode, "updateURL", "");
@@ -481,44 +777,54 @@ public class ScriptManager {
                     String fetchUrl = !downloadUrl.isEmpty() ? downloadUrl : updateUrl;
 
                     String metaText = httpGetText(checkUrl);
-                    if (metaText == null || !metaText.contains("==UserScript==")) continue;
+                    if (metaText == null) {
+                        // Keep any valid cached pending entry on transient network blip
+                        JSONObject oldEntry = prevPending.optJSONObject(id);
+                        if (oldEntry != null) {
+                            String oldVer = oldEntry.optString("version", "");
+                            String oldUrl = oldEntry.optString("url", "");
+                            if (!oldVer.isEmpty() && !oldUrl.isEmpty() && isNewerVersion(oldVer, localVer)) {
+                                nextPending.put(id, oldEntry);
+                                available.add(new PendingUpdate(id, name, localVer, oldVer, oldUrl));
+                            }
+                        }
+                        continue;
+                    }
+
+                    if (!metaText.contains("==UserScript==")) continue;
 
                     String remoteVer = extractMeta(metaText, "version", "");
                     if (remoteVer.isEmpty() || !isNewerVersion(remoteVer, localVer)) continue;
 
-                    String newCode = checkUrl.equals(fetchUrl) ? metaText : httpGetText(fetchUrl);
-                    if (newCode == null || !newCode.contains("==UserScript==")) continue;
-
-                    String id = o.optString("id", UUID.randomUUID().toString());
-                    String name = o.optString("name", "Script");
-                    boolean enabled = o.optBoolean("enabled", true);
-                    arr.put(i, createScriptJson(id, name, newCode, enabled));
-                    updatedCount++;
+                    JSONObject entry = new JSONObject()
+                            .put("version", remoteVer)
+                            .put("url", fetchUrl);
+                    nextPending.put(id, entry);
+                    available.add(new PendingUpdate(id, name, localVer, remoteVer, fetchUrl));
                 }
 
+                savePendingUpdatesJson(nextPending);
                 prefs.edit().putLong(KEY_LAST_UPDATE_CHECK, System.currentTimeMillis()).apply();
 
-                final int finalUpdated = updatedCount;
-                final JSONArray finalArr = arr;
                 activity.runOnUiThread(() -> {
-                    if (finalUpdated > 0) {
-                        saveScriptsJson(finalArr);
-                        if (onUpdated != null) onUpdated.run();
-                        String msg = finalUpdated == 1
-                                ? "1 userscript updated (reload page to apply)"
-                                : finalUpdated + " userscripts updated (reload page to apply)";
-                        Toast.makeText(activity, msg, Toast.LENGTH_LONG).show();
+                    if (onChecked != null) onChecked.run();
+                    if (!available.isEmpty()) {
+                        showUpdatesConfirmDialog(available, onChecked);
                     } else if (showNoUpdateToast) {
                         Toast.makeText(activity, "All userscripts are up to date", Toast.LENGTH_SHORT).show();
                     }
                 });
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            } finally {
+                isCheckingUpdates.set(false);
+            }
         });
     }
 
     private String httpGetText(String urlStr) {
+        HttpURLConnection conn = null;
         try {
-            HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
             conn.setConnectTimeout(10000);
             conn.setReadTimeout(10000);
             conn.setInstanceFollowRedirects(true);
@@ -531,6 +837,8 @@ public class ScriptManager {
             return sb.toString();
         } catch (Exception e) {
             return null;
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 
@@ -540,12 +848,20 @@ public class ScriptManager {
         String[] lParts = local.replaceAll("[^0-9.]", "").split("\\.");
         int len = Math.max(rParts.length, lParts.length);
         for (int i = 0; i < len; i++) {
-            int r = (i < rParts.length && !rParts[i].isEmpty()) ? Integer.parseInt(rParts[i]) : 0;
-            int l = (i < lParts.length && !lParts[i].isEmpty()) ? Integer.parseInt(lParts[i]) : 0;
+            long r = (i < rParts.length) ? parseSafeLong(rParts[i]) : 0L;
+            long l = (i < lParts.length) ? parseSafeLong(lParts[i]) : 0L;
             if (r > l) return true;
             if (r < l) return false;
         }
         return false;
+    }
+
+    private long parseSafeLong(String s) {
+        try {
+            return (s == null || s.isEmpty()) ? 0L : Long.parseLong(s);
+        } catch (Exception e) {
+            return 0L;
+        }
     }
 
     private int dp(int val) {

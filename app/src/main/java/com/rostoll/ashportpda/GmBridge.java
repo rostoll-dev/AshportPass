@@ -1,7 +1,10 @@
 package com.rostoll.ashportpda;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.net.Uri;
 import android.util.Log;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
@@ -17,16 +20,18 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class GmBridge {
-    private static final String TAG = "AshportPDA_JS";
+    private static final String TAG = "AshportPass_JS";
     private final SharedPreferences prefs;
     private final WebView webView;
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final SecureKeyStore secureKeyStore;
+    private volatile String currentUrl = "";
 
     public GmBridge(Context context, WebView webView) {
         this.prefs = context.getSharedPreferences("AshportPDA_GMStorage", Context.MODE_PRIVATE);
@@ -34,39 +39,76 @@ public class GmBridge {
         this.secureKeyStore = new SecureKeyStore(context);
     }
 
+    public void setCurrentUrl(String url) {
+        this.currentUrl = url != null ? url : "";
+    }
+
+    private boolean isAshportOrigin() {
+        String u = currentUrl;
+        if (u == null || u.isEmpty()) return false;
+        try {
+            Uri uri = Uri.parse(u);
+            String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.US) : "";
+            String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.US) : "";
+            return "https".equals(scheme) && (host.equals("ashport.net") || host.endsWith(".ashport.net"));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     @JavascriptInterface
     public String getApiKey() {
+        if (!isAshportOrigin()) {
+            Log.w(TAG, "Blocked getApiKey() from untrusted origin: " + currentUrl);
+            return "";
+        }
         return secureKeyStore.getApiKey();
     }
 
     @JavascriptInterface
     public void setValue(String key, String value) {
+        if (!isAshportOrigin()) return;
         prefs.edit().putString(key, value).apply();
     }
 
     @JavascriptInterface
     public String getValue(String key, String defaultValue) {
+        if (!isAshportOrigin()) return defaultValue;
         return prefs.getString(key, defaultValue);
     }
 
     @JavascriptInterface
     public void deleteValue(String key) {
+        if (!isAshportOrigin()) return;
         prefs.edit().remove(key).apply();
     }
 
     @JavascriptInterface
     public String listValues() {
+        if (!isAshportOrigin()) return "[]";
         Map<String, ?> all = prefs.getAll();
         return new JSONArray(all.keySet()).toString();
     }
 
     @JavascriptInterface
+    public void setClipboard(final String text) {
+        if (!isAshportOrigin()) return;
+        webView.post(() -> {
+            ClipboardManager cm = (ClipboardManager) webView.getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("Ashport Pass", text != null ? text : ""));
+            }
+        });
+    }
+
+    @JavascriptInterface
     public void log(String message) {
-        Log.d(TAG, message);
+        Log.d(TAG, message != null ? message : "");
     }
 
     @JavascriptInterface
     public void showToast(final String message) {
+        if (!isAshportOrigin()) return;
         webView.post(() -> android.widget.Toast.makeText(
                 webView.getContext(),
                 message,
@@ -77,12 +119,21 @@ public class GmBridge {
     @JavascriptInterface
     public void xmlHttpRequest(final String requestId, final String method, final String urlStr,
                                final String headersJson, final String bodyData) {
+        if (!isAshportOrigin()) {
+            resolveError(requestId, "Blocked: untrusted origin");
+            return;
+        }
+        if (urlStr == null || !(urlStr.startsWith("https://") || urlStr.startsWith("http://"))) {
+            resolveError(requestId, "Blocked: unsupported URL scheme");
+            return;
+        }
+
         executor.execute(() -> {
             HttpURLConnection conn = null;
             try {
                 URL url = new URL(urlStr);
                 conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod(method != null ? method.toUpperCase() : "GET");
+                conn.setRequestMethod(method != null ? method.toUpperCase(Locale.US) : "GET");
                 conn.setConnectTimeout(15000);
                 conn.setReadTimeout(15000);
 
@@ -125,16 +176,20 @@ public class GmBridge {
                         "window.__gmResolveXhr(" + JSONObject.quote(requestId) + ", true, " + payload + ");", null));
 
             } catch (Exception e) {
-                try {
-                    JSONObject err = new JSONObject();
-                    err.put("error", e.getMessage());
-                    final String payload = err.toString();
-                    webView.post(() -> webView.evaluateJavascript(
-                            "window.__gmResolveXhr(" + JSONObject.quote(requestId) + ", false, " + payload + ");", null));
-                } catch (Exception ignored) {}
+                resolveError(requestId, e.getMessage());
             } finally {
                 if (conn != null) conn.disconnect();
             }
         });
+    }
+
+    private void resolveError(final String requestId, final String msg) {
+        try {
+            JSONObject err = new JSONObject();
+            err.put("error", msg != null ? msg : "Request error");
+            final String payload = err.toString();
+            webView.post(() -> webView.evaluateJavascript(
+                    "window.__gmResolveXhr(" + JSONObject.quote(requestId) + ", false, " + payload + ");", null));
+        } catch (Exception ignored) {}
     }
 }

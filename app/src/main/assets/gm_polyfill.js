@@ -16,6 +16,12 @@
         }
     };
 
+    window.GM_info = {
+        scriptHandler: "AshportPass",
+        version: "1.4.0",
+        script: {}
+    };
+
     window.GM_setValue = function(key, value) {
         try {
             window.AndroidGMBridge.setValue(String(key), JSON.stringify(value));
@@ -43,6 +49,16 @@
             return JSON.parse(window.AndroidGMBridge.listValues());
         } catch (e) {
             return [];
+        }
+    };
+
+    window.GM_setClipboard = function(text) {
+        try {
+            if (window.AndroidGMBridge && window.AndroidGMBridge.setClipboard) {
+                window.AndroidGMBridge.setClipboard(String(text == null ? "" : text));
+            }
+        } catch (e) {
+            console.error("GM_setClipboard error:", e);
         }
     };
 
@@ -77,15 +93,16 @@
     };
 
     window.GM = {
+        info: window.GM_info,
         setValue: async (k, v) => window.GM_setValue(k, v),
         getValue: async (k, d) => window.GM_getValue(k, d),
         deleteValue: async (k) => window.GM_deleteValue(k),
         listValues: async () => window.GM_listValues(),
+        setClipboard: async (t) => window.GM_setClipboard(t),
         addStyle: (css) => window.GM_addStyle(css),
         xmlHttpRequest: (details) => window.GM_xmlhttpRequest(details)
     };
 
-    // Optional PDA-style Promise wrappers for cross-origin GET/POST
     window.PDA_httpGet = function(url, headers = {}) {
         return new Promise((resolve, reject) => {
             window.GM_xmlhttpRequest({

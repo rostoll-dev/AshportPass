@@ -32,6 +32,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class AutoUpdater {
     public static final String GITHUB_REPO = "rostoll-dev/AshportPass";
@@ -43,6 +44,7 @@ public class AutoUpdater {
 
     private final Activity activity;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean isChecking = new AtomicBoolean(false);
 
     public AutoUpdater(Activity activity) {
         this.activity = activity;
@@ -66,6 +68,12 @@ public class AutoUpdater {
     }
 
     public void checkForUpdates(boolean manualCheck) {
+        if (!isChecking.compareAndSet(false, true)) {
+            if (manualCheck) {
+                Toast.makeText(activity, "Already checking for updates...", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
         if (manualCheck) {
             Toast.makeText(activity, "Checking GitHub for Ashport Pass updates...", Toast.LENGTH_SHORT).show();
         }
@@ -131,6 +139,7 @@ public class AutoUpdater {
                 }
             } finally {
                 if (conn != null) conn.disconnect();
+                isChecking.set(false);
             }
         });
     }
@@ -143,20 +152,20 @@ public class AutoUpdater {
         String[] lParts = cleanLocal.split("\\.");
         int len = Math.max(rParts.length, lParts.length);
         for (int i = 0; i < len; i++) {
-            int r = i < rParts.length ? parseSafeInt(rParts[i]) : 0;
-            int l = i < lParts.length ? parseSafeInt(lParts[i]) : 0;
+            long r = i < rParts.length ? parseSafeLong(rParts[i]) : 0L;
+            long l = i < lParts.length ? parseSafeLong(lParts[i]) : 0L;
             if (r > l) return true;
             if (r < l) return false;
         }
         return false;
     }
 
-    private int parseSafeInt(String s) {
+    private long parseSafeLong(String s) {
         try {
             String base = s.split("-")[0].replaceAll("[^0-9]", "");
-            return base.isEmpty() ? 0 : Integer.parseInt(base);
+            return base.isEmpty() ? 0L : Long.parseLong(base);
         } catch (Exception e) {
-            return 0;
+            return 0L;
         }
     }
 
