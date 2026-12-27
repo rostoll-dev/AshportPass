@@ -193,6 +193,8 @@ public class ApiTimerManager {
         SharedPreferences.Editor ed = prefs.edit()
                 .remove("cached_timers")
                 .remove("cached_key_info")
+                .remove("cached_player_name")
+                .remove("cached_player_name_ts")
                 .remove("server_offset_ms")
                 .remove("last_fetch_local_ms")
                 .remove(PREF_LAST_NO_HEIST_MS);
@@ -569,18 +571,35 @@ public class ApiTimerManager {
                 JSONObject keyResp = fetchEndpointStatic("/v1/key", apiKey);
                 JSONObject timersResp = fetchEndpointStatic("/v1/me/timers", apiKey);
 
+                String cachedName = prefs.getString("cached_player_name", "");
+                long cachedNameTs = prefs.getLong("cached_player_name_ts", 0L);
+                if (showToast || cachedName.isEmpty() || (System.currentTimeMillis() - cachedNameTs > 24L * 60L * 60L * 1000L)) {
+                    try {
+                        JSONObject meResp = fetchEndpointStatic("/v1/me", apiKey);
+                        String pName = meResp.optString("name", "").trim();
+                        if (!pName.isEmpty()) {
+                            cachedName = pName;
+                            cachedNameTs = System.currentTimeMillis();
+                        }
+                    } catch (Exception ignored) {}
+                }
+
                 long serverNow = timersResp.optLong("now", System.currentTimeMillis());
                 serverTimeOffsetMs = serverNow - System.currentTimeMillis();
                 lastFetchLocalMs = System.currentTimeMillis();
                 lastKeyInfoJson = keyResp;
                 lastTimersJson = timersResp;
 
-                prefs.edit()
+                SharedPreferences.Editor ed = prefs.edit()
                         .putString("cached_key_info", keyResp.toString())
                         .putString("cached_timers", timersResp.toString())
                         .putLong("server_offset_ms", serverTimeOffsetMs)
-                        .putLong("last_fetch_local_ms", lastFetchLocalMs)
-                        .apply();
+                        .putLong("last_fetch_local_ms", lastFetchLocalMs);
+                if (!cachedName.isEmpty()) {
+                    ed.putString("cached_player_name", cachedName)
+                      .putLong("cached_player_name_ts", cachedNameTs);
+                }
+                ed.apply();
 
                 scheduleAlarmsStatic(activity, prefs, timersResp, serverTimeOffsetMs);
                 scheduleBackgroundHeartbeat(activity);

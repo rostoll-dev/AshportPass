@@ -68,6 +68,7 @@ public class MainActivity extends Activity {
     private static final String DEFAULT_URL = "https://ashport.net";
     private static final int REQ_POST_NOTIFICATIONS = 2001;
     private static final int REQ_FILE_CHOOSER = 2002;
+    private static final int REQ_MAILBOX_FILE = 2003;
 
     private static class BrowserTab {
         WebView webView;
@@ -83,24 +84,36 @@ public class MainActivity extends Activity {
 
     private FrameLayout rootContainer;
     private LinearLayout hubView;
+    private ScrollView hubScroll;
     private LinearLayout browserView;
 
+    private TextView closeToHubBtn;
     private TextView topTitleBox;
     private TextView quickBookmark1;
     private TextView quickBookmark2;
     private LinearLayout findBar;
     private EditText findInput;
     private FrameLayout webViewStack;
+    private LinearLayout bottomBar;
     private LinearLayout tabStrip;
     private TextView hubStatusSubtitle;
     private TextView linkCardTitle;
     private TextView linkCardSub;
     private LinearLayout linkCardContainer;
 
+    private View timerDashboardView;
+    private View scriptsHubCard;
+    private View shortcutsHubCard;
+    private View mailboxHubCard;
+    private View updatesHubCard;
+    private View guideHubCard;
+
     private ScriptManager scriptManager;
     private ShortcutManager shortcutManager;
     private ApiTimerManager apiTimerManager;
     private AutoUpdater autoUpdater;
+    private MailboxManager mailboxManager;
+    private TutorialManager tutorialManager;
     private String cachedPolyfill = "";
     private ValueCallback<Uri[]> filePathCallback;
 
@@ -116,6 +129,7 @@ public class MainActivity extends Activity {
         scriptManager = new ScriptManager(this, this::rebindScriptsAcrossAllTabs);
         apiTimerManager = new ApiTimerManager(this);
         autoUpdater = new AutoUpdater(this);
+        mailboxManager = new MailboxManager(this, REQ_MAILBOX_FILE);
 
         rootContainer = new FrameLayout(this);
         rootContainer.setBackgroundColor(Color.parseColor("#0b1926"));
@@ -130,6 +144,8 @@ public class MainActivity extends Activity {
 
         setContentView(rootContainer);
 
+        setupTutorialManager();
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     OnBackInvokedDispatcher.PRIORITY_DEFAULT,
@@ -142,6 +158,89 @@ public class MainActivity extends Activity {
         showBrowser();
 
         startOnboardingFlow();
+        rootContainer.postDelayed(() -> {
+            if (tutorialManager != null) tutorialManager.startIfFirstTime();
+        }, 650L);
+    }
+
+    private void setupTutorialManager() {
+        tutorialManager = new TutorialManager(this, rootContainer, new TutorialManager.ScreenNavigator() {
+            @Override
+            public void showBrowserScreen() {
+                showBrowser();
+            }
+
+            @Override
+            public void showHubScreen() {
+                showHub();
+            }
+
+            @Override
+            public void scrollHubToView(View target) {
+                if (hubScroll != null && target != null) {
+                    hubScroll.post(() -> {
+                        int y = Math.max(0, target.getTop() - dp(24));
+                        hubScroll.smoothScrollTo(0, y);
+                    });
+                }
+            }
+        });
+
+        List<TutorialManager.TourStep> tourSteps = new ArrayList<>();
+        tourSteps.add(new TutorialManager.TourStep(
+                false, closeToHubBtn,
+                "Switch to Utilities Hub",
+                "Tap ✕ anytime to open the Ashport Pass Hub for Live Timers, Userscripts, Shortcuts, Mailbox, and App Updates."
+        ));
+        tourSteps.add(new TutorialManager.TourStep(
+                false, topTitleBox,
+                "Browser Options & Tools",
+                "Tap the dashed title bar to navigate to any ashport.net URL, copy the link, Find in Page, adjust Zoom, or open User Scripts and Mailbox."
+        ));
+        tourSteps.add(new TutorialManager.TourStep(
+                false, quickBookmark1,
+                "Quick Bookmarks (☆)",
+                "Tap ☆ to jump to a saved page. Long-press either bookmark slot to save the current page with your own custom emoji."
+        ));
+        tourSteps.add(new TutorialManager.TourStep(
+                false, bottomBar,
+                "Tabs & Gestures",
+                "Tap ⊕ to open a new tab, ••• to duplicate or close tabs, and long-press any tab in the strip to close it instantly."
+        ));
+        tourSteps.add(new TutorialManager.TourStep(
+                true, timerDashboardView,
+                "Live Timers, API Key & Alerts",
+                "Tap 🔑 API Key to store your 'profile' key (AES-256 encrypted) for live bars, cooldowns, 3-state Heist timers, and Android live/completion notifications."
+        ));
+        tourSteps.add(new TutorialManager.TourStep(
+                true, scriptsHubCard,
+                "User Scripts Manager",
+                "Paste, edit, or install .user.js scripts from a URL, toggle them on/off, and get confirmation-gated script update checks."
+        ));
+        tourSteps.add(new TutorialManager.TourStep(
+                true, shortcutsHubCard,
+                "Saved Shortcuts",
+                "Keep your favorite Ashport pages one tap away. Tap a shortcut to open it here, or long-press to open it in a new tab."
+        ));
+        tourSteps.add(new TutorialManager.TourStep(
+                true, mailboxHubCard,
+                "Feedback & Data Mailbox",
+                "Send suggestions, bug reports, or .json captures straight to Rostoll—auto-filling your cached name/ID without ever sending your API key."
+        ));
+        tourSteps.add(new TutorialManager.TourStep(
+                true, guideHubCard,
+                "Updates, Links & Cheat Sheet",
+                "Check GitHub Releases for new APKs, enable Android 'Open by default' for ashport.net links, and reopen this tour or the Cheat Sheet anytime here."
+        ));
+        tutorialManager.setSteps(tourSteps);
+    }
+
+    private String getCurrentActiveUrl() {
+        BrowserTab active = getActiveTab();
+        if (active == null) return DEFAULT_URL;
+        String wvUrl = active.webView != null ? active.webView.getUrl() : null;
+        if (wvUrl != null && !wvUrl.trim().isEmpty()) return wvUrl;
+        return active.url != null ? active.url : DEFAULT_URL;
     }
 
     private String normalizeAshportUrl(String raw) {
@@ -215,6 +314,12 @@ public class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_MAILBOX_FILE) {
+            if (mailboxManager != null) {
+                mailboxManager.handleFilePickerResult(resultCode, data);
+            }
+            return;
+        }
         if (requestCode == REQ_FILE_CHOOSER) {
             if (filePathCallback == null) return;
             Uri[] results = null;
@@ -378,7 +483,7 @@ public class MainActivity extends Activity {
         layout.setOrientation(LinearLayout.VERTICAL);
         layout.setBackgroundColor(Color.parseColor("#0b1926"));
 
-        ScrollView scroll = new ScrollView(this);
+        hubScroll = new ScrollView(this);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(18);
@@ -438,16 +543,18 @@ public class MainActivity extends Activity {
         updateLinkStatusCardUI(isAshportLinkHandlingEnabled());
         content.addView(linkCardContainer);
 
-        content.addView(apiTimerManager.buildDashboardView());
+        timerDashboardView = apiTimerManager.buildDashboardView();
+        content.addView(timerDashboardView);
 
-        content.addView(makeHubCard(
+        scriptsHubCard = makeHubCard(
                 "📜  User Scripts Manager",
                 "Toggle, edit, paste, or install .user.js scripts from URL",
                 "#234156",
                 v -> scriptManager.showScriptManagerDialog()
-        ));
+        );
+        content.addView(scriptsHubCard);
 
-        content.addView(makeHubCard(
+        shortcutsHubCard = makeHubCard(
                 "♡  Saved Shortcuts",
                 "Quick-jump to your favorite Ashport city pages",
                 "#234156",
@@ -455,17 +562,40 @@ public class MainActivity extends Activity {
                     showBrowser();
                     openUrlSafely(getActiveTab(), url, newTab);
                 })
-        ));
+        );
+        content.addView(shortcutsHubCard);
 
-        content.addView(makeHubCard(
+        mailboxHubCard = makeHubCard(
+                "📬  Feedback & Data Mailbox",
+                "Send suggestions, bug reports, or JSON data directly to Rostoll",
+                "#234156",
+                v -> mailboxManager.showMailboxDialog(
+                        getCurrentActiveUrl(),
+                        autoUpdater != null ? autoUpdater.getCurrentVersionName() : "1.0.0"
+                )
+        );
+        content.addView(mailboxHubCard);
+
+        guideHubCard = makeHubCard(
+                "❓  App Guide & Cheat Sheet",
+                "Replay the interactive spotlight tour or view tips & gestures",
+                "#234156",
+                v -> {
+                    if (tutorialManager != null) tutorialManager.showGuideMenu();
+                }
+        );
+        content.addView(guideHubCard);
+
+        updatesHubCard = makeHubCard(
                 "⬇  App Updates (v" + (autoUpdater != null ? autoUpdater.getCurrentVersionName() : "1.0.0") + ")",
                 "Tap to check GitHub Releases for a newer Ashport Pass APK",
                 "#234156",
                 v -> autoUpdater.checkForUpdates(true)
-        ));
+        );
+        content.addView(updatesHubCard);
 
-        scroll.addView(content);
-        layout.addView(scroll, new LinearLayout.LayoutParams(
+        hubScroll.addView(content);
+        layout.addView(hubScroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         return layout;
     }
@@ -516,7 +646,7 @@ public class MainActivity extends Activity {
         topBar.setBackgroundColor(Color.parseColor("#1a1c1e"));
         topBar.setPadding(dp(6), dp(6), dp(6), dp(6));
 
-        TextView closeToHubBtn = new TextView(this);
+        closeToHubBtn = new TextView(this);
         closeToHubBtn.setText("✕");
         closeToHubBtn.setTextColor(Color.parseColor("#d0d0d0"));
         closeToHubBtn.setTextSize(20f);
@@ -613,7 +743,7 @@ public class MainActivity extends Activity {
         root.addView(webViewStack, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        LinearLayout bottomBar = new LinearLayout(this);
+        bottomBar = new LinearLayout(this);
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
         bottomBar.setGravity(Gravity.CENTER_VERTICAL);
         bottomBar.setBackgroundColor(Color.parseColor("#1e2022"));
@@ -651,7 +781,7 @@ public class MainActivity extends Activity {
 
     private void showOptionsModal() {
         BrowserTab active = getActiveTab();
-        final String currentUrl = active != null ? active.webView.getUrl() : DEFAULT_URL;
+        final String currentUrl = getCurrentActiveUrl();
         final String currentTitle = active != null ? active.title : "Ashport";
 
         AlertDialog.Builder builder = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog);
@@ -807,6 +937,14 @@ public class MainActivity extends Activity {
         panel.addView(makeModalActionButton("📜   User Scripts", v -> {
             dialog.dismiss();
             scriptManager.showScriptManagerDialog();
+        }));
+
+        panel.addView(makeModalActionButton("📬   Feedback / Send Data", v -> {
+            dialog.dismiss();
+            mailboxManager.showMailboxDialog(
+                    currentUrl,
+                    autoUpdater != null ? autoUpdater.getCurrentVersionName() : "1.0.0"
+            );
         }));
 
         scroll.addView(panel);
@@ -1197,6 +1335,10 @@ public class MainActivity extends Activity {
     }
 
     private void handleBackNavigation() {
+        if (tutorialManager != null && tutorialManager.isShowing()) {
+            tutorialManager.dismissTour(true);
+            return;
+        }
         if (browserView.getVisibility() == View.VISIBLE) {
             BrowserTab active = getActiveTab();
             if (active != null && active.webView.canGoBack()) {
@@ -1250,6 +1392,12 @@ public class MainActivity extends Activity {
         if (filePathCallback != null) {
             filePathCallback.onReceiveValue(null);
             filePathCallback = null;
+        }
+        if (mailboxManager != null) {
+            mailboxManager.shutdown();
+        }
+        if (tutorialManager != null) {
+            tutorialManager.dismissTour(false);
         }
         super.onDestroy();
     }
@@ -1331,8 +1479,7 @@ public class MainActivity extends Activity {
 
     private void showQuickBookmarkDialog(final int slot) {
         BrowserTab active = getActiveTab();
-        final String currentUrl = (active != null && active.webView.getUrl() != null)
-                ? active.webView.getUrl() : DEFAULT_URL;
+        final String currentUrl = getCurrentActiveUrl();
         final String currentTitle = active != null ? active.title : "Ashport";
 
         SharedPreferences prefs = getSharedPreferences("AshportPDA_AppPrefs", Context.MODE_PRIVATE);
