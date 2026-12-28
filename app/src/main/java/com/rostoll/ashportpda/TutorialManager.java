@@ -26,7 +26,7 @@ import java.util.List;
 
 public class TutorialManager {
     // Bump TOUR_VERSION in future releases when new major features are added
-    private static final int TOUR_VERSION = 2;
+    private static final int TOUR_VERSION = 3;
     private static final String PREFS_NAME = "AshportPDA_AppPrefs";
     private static final String KEY_SEEN_VERSION = "tutorial_seen_version";
 
@@ -43,12 +43,18 @@ public class TutorialManager {
         final View targetView;
         final String title;
         final String body;
+        final int sinceVersion;
 
         public TourStep(boolean onHub, View targetView, String title, String body) {
+            this(onHub, targetView, title, body, 1);
+        }
+
+        public TourStep(boolean onHub, View targetView, String title, String body, int sinceVersion) {
             this.onHub = onHub;
             this.targetView = targetView;
             this.title = title;
             this.body = body;
+            this.sinceVersion = Math.max(1, sinceVersion);
         }
     }
 
@@ -56,6 +62,7 @@ public class TutorialManager {
     private final FrameLayout rootContainer;
     private final ScreenNavigator navigator;
     private final List<TourStep> steps = new ArrayList<>();
+    private final List<TourStep> activeSteps = new ArrayList<>();
 
     private FrameLayout overlayRoot;
     private SpotlightView spotlightView;
@@ -67,6 +74,7 @@ public class TutorialManager {
     private Button nextBtn;
     private int currentIndex = 0;
     private boolean showing = false;
+    private boolean isUpdateTour = false;
 
     public TutorialManager(Activity activity, FrameLayout rootContainer, ScreenNavigator navigator) {
         this.activity = activity;
@@ -88,9 +96,24 @@ public class TutorialManager {
     public void startIfFirstTime() {
         SharedPreferences prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         int seen = prefs.getInt(KEY_SEEN_VERSION, 0);
-        if (seen < TOUR_VERSION && !steps.isEmpty()) {
-            startTour();
+        if (seen >= TOUR_VERSION || steps.isEmpty()) return;
+
+        if (seen == 0) {
+            startSteps(steps, false);
+            return;
         }
+
+        List<TourStep> delta = new ArrayList<>();
+        for (TourStep s : steps) {
+            if (s.sinceVersion > seen) {
+                delta.add(s);
+            }
+        }
+        if (delta.isEmpty()) {
+            markTourSeen();
+            return;
+        }
+        startSteps(delta, true);
     }
 
     private void markTourSeen() {
@@ -119,8 +142,15 @@ public class TutorialManager {
     }
 
     public void startTour() {
-        if (steps.isEmpty() || activity.isFinishing() || activity.isDestroyed()) return;
+        startSteps(steps, false);
+    }
+
+    private void startSteps(List<TourStep> toPlay, boolean updateOnly) {
+        if (toPlay == null || toPlay.isEmpty() || activity.isFinishing() || activity.isDestroyed()) return;
         dismissTour(false);
+        activeSteps.clear();
+        activeSteps.addAll(toPlay);
+        isUpdateTour = updateOnly;
         buildOverlay();
         showing = true;
         currentIndex = 0;
@@ -130,6 +160,8 @@ public class TutorialManager {
     public void dismissTour(boolean markSeen) {
         if (markSeen) markTourSeen();
         showing = false;
+        isUpdateTour = false;
+        activeSteps.clear();
         if (navigator != null) navigator.onTourDismissed();
         if (overlayRoot != null) {
             rootContainer.removeView(overlayRoot);
@@ -224,7 +256,7 @@ public class TutorialManager {
 
         nextBtn = makeSmallBtn("Next ▶", "#f2851d");
         nextBtn.setOnClickListener(v -> {
-            if (currentIndex < steps.size() - 1) {
+            if (currentIndex < activeSteps.size() - 1) {
                 currentIndex++;
                 renderStep(currentIndex);
             } else {
@@ -248,8 +280,8 @@ public class TutorialManager {
     }
 
     private void renderStep(final int index) {
-        if (!showing || index < 0 || index >= steps.size()) return;
-        final TourStep step = steps.get(index);
+        if (!showing || index < 0 || index >= activeSteps.size()) return;
+        final TourStep step = activeSteps.get(index);
 
         if (step.onHub) {
             navigator.showHubScreen();
@@ -258,11 +290,12 @@ public class TutorialManager {
         }
         navigator.onStepRendered(step);
 
-        stepBadgeTv.setText("STEP " + (index + 1) + " OF " + steps.size());
+        String prefix = isUpdateTour ? "WHAT'S NEW • " : "STEP ";
+        stepBadgeTv.setText(prefix + (index + 1) + " OF " + activeSteps.size());
         titleTv.setText(step.title);
         bodyTv.setText(step.body);
         backBtn.setVisibility(index == 0 ? View.GONE : View.VISIBLE);
-        nextBtn.setText(index == steps.size() - 1 ? "Done ✓" : "Next ▶");
+        nextBtn.setText(index == activeSteps.size() - 1 ? "Done ✓" : "Next ▶");
 
         if (step.onHub && step.targetView != null) {
             navigator.scrollHubToView(step.targetView);
@@ -271,7 +304,7 @@ public class TutorialManager {
         overlayRoot.postDelayed(() -> {
             if (!showing || overlayRoot == null || spotlightView == null || tooltipCard == null) return;
             positionSpotlightAndCard(step.targetView);
-        }, step.onHub ? 140L : 60L);
+        }, step.onHub ? 220L : 60L);
     }
 
     private void positionSpotlightAndCard(View target) {
@@ -331,7 +364,7 @@ public class TutorialManager {
 
         addCheatSection(content, "🌐 BROWSER, QUICK ITEMS & GESTURES", new String[]{
                 "• ✕ (Top-left): Switch between the Browser and Utilities Hub.",
-                "• Dashed Title Bar: Opens Options (Go to URL, Copy URL, Find in Page, Zoom —/↻/＋, User Scripts, Mailbox).",
+                "• Dashed Title Bar: Opens Options (Go to URL, Copy URL, Find in Page, Zoom —/↻/＋, User Scripts, Message Center).",
                 "• ☆ / ★ Quick Bookmarks: Tap to jump; long-press either slot to save the current page with a custom emoji.",
                 "• ⚡ Quick Items Bar (Inventory): Appears automatically on /inventory. Tap + to pin medical, boosters, or drugs across all tabs; long-press any chip to set multi-use (1 / 5 / 10 / MAX) or reorder; toggle Instant Drugs in + Setup.",
                 "• Bottom Tab Strip: Tap to switch tabs; long-press any tab to close it.",
@@ -350,8 +383,12 @@ public class TutorialManager {
                 "• Saved Shortcuts: Tap a shortcut to open in the current tab, or long-press to open in a new tab."
         });
 
-        addCheatSection(content, "📬 MAILBOX, LINKS & UPDATES", new String[]{
-                "• Feedback & Data Mailbox: Send suggestions, bug reports, pasted JSON, or .json/.txt/.log files (up to 1.5 MB) straight to Rostoll. Your API key is never sent.",
+        addCheatSection(content, "📬 MESSAGE CENTER", new String[]{
+                "• 1-Tap Verification: Verify your Ashport ID once using your saved 'profile' API key (checked in memory via /v1/me and immediately discarded — never stored or logged).",
+                "• Tickets & Threaded Chat: Open suggestions, bug reports, or data captures with pasted JSON or .json/.txt/.log files (up to 1.5 MB), chat on threads, reopen closed tickets by replying, and get background reply alerts."
+        });
+
+        addCheatSection(content, "🔗 LINKS & APP UPDATES", new String[]{
                 "• Catch Ashport Links: Enable 'Open by default' for ashport.net in Android settings so Discord links open directly in Ashport Pass.",
                 "• App Updates: Checks GitHub Releases for newer signed APKs."
         });

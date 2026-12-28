@@ -73,6 +73,15 @@ public class ApiTimerManager {
     private static final String PREF_NOTIFY_NO_HEIST = "notify_no_heist";
     private static final String PREF_LAST_NO_HEIST_MS = "last_no_heist_notif_ms";
 
+    private static class ApiAuthException extends Exception {
+        final int httpCode;
+
+        ApiAuthException(int httpCode, String message) {
+            super(message);
+            this.httpCode = httpCode;
+        }
+    }
+
     private static final String[][] TIMER_CONFIGS = {
             {"108", "notify_travel",  "live_travel",  "true",  "✈️ Flight / Travel"},
             {"109", "notify_status",  "live_status",  "true",  "🏥 Hospital / Jail"},
@@ -141,6 +150,7 @@ public class ApiTimerManager {
     private final SharedPreferences prefs;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler tickHandler = new Handler(Looper.getMainLooper());
+    private Runnable onKeyChangedListener;
 
     private JSONObject lastTimersJson = null;
     private JSONObject lastKeyInfoJson = null;
@@ -175,6 +185,16 @@ public class ApiTimerManager {
         loadCachedData();
         if (keyStore.hasApiKey()) {
             scheduleBackgroundHeartbeat(activity);
+        }
+    }
+
+    public void setOnKeyChangedListener(Runnable listener) {
+        this.onKeyChangedListener = listener;
+    }
+
+    private void notifyKeyChanged() {
+        if (onKeyChangedListener != null) {
+            onKeyChangedListener.run();
         }
     }
 
@@ -382,29 +402,39 @@ public class ApiTimerManager {
                 .setView(layout)
                 .setPositiveButton("Save & Verify", (d, w) -> {
                     String entered = keyInput.getText().toString().trim();
+                    String previous = keyStore.getApiKey();
                     if (entered.isEmpty()) {
                         keyStore.clearApiKey();
+                        MailboxManager.onApiKeyInvalidated(activity);
                         lastTimersJson = null;
                         lastKeyInfoJson = null;
                         clearCachedTimerDataOnly();
                         cancelAllNotificationsAndAlarms(activity);
                         updateHeaderStatus();
                         renderTimersContent();
+                        notifyKeyChanged();
                         Toast.makeText(activity, "API Key cleared", Toast.LENGTH_SHORT).show();
                     } else {
+                        boolean changed = !entered.equals(previous);
                         keyStore.saveApiKey(entered);
+                        if (changed) {
+                            MailboxManager.onApiKeyInvalidated(activity);
+                            notifyKeyChanged();
+                        }
                         updateHeaderStatus();
                         syncTimersNow(true);
                     }
                 })
                 .setNeutralButton("Clear Key", (d, w) -> {
                     keyStore.clearApiKey();
+                    MailboxManager.onApiKeyInvalidated(activity);
                     lastTimersJson = null;
                     lastKeyInfoJson = null;
                     clearCachedTimerDataOnly();
                     cancelAllNotificationsAndAlarms(activity);
                     updateHeaderStatus();
                     renderTimersContent();
+                    notifyKeyChanged();
                     Toast.makeText(activity, "API Key removed from vault", Toast.LENGTH_SHORT).show();
                 })
                 .setNegativeButton("Cancel", null)
@@ -581,6 +611,8 @@ public class ApiTimerManager {
                             cachedName = pName;
                             cachedNameTs = System.currentTimeMillis();
                         }
+                    } catch (ApiAuthException ae) {
+                        throw ae;
                     } catch (Exception ignored) {}
                 }
 
@@ -612,6 +644,18 @@ public class ApiTimerManager {
                         Toast.makeText(activity, "Ashport timers & live updates synced!", Toast.LENGTH_SHORT).show();
                     }
                 });
+            } catch (ApiAuthException ae) {
+                MailboxManager.onApiKeyInvalidated(activity);
+                final String msg = ae.getMessage() != null ? ae.getMessage() : "API key rejected (HTTP " + ae.httpCode + ")";
+                activity.runOnUiThread(() -> {
+                    isFetching = false;
+                    updateHeaderStatus();
+                    notifyKeyChanged();
+                    if (syncStatusText != null) syncStatusText.setText("API Key Error: " + msg);
+                    if (showToast) {
+                        Toast.makeText(activity, "API Key Rejected: " + msg, Toast.LENGTH_LONG).show();
+                    }
+                });
             } catch (Exception e) {
                 final String msg = e.getMessage() != null ? e.getMessage() : "Sync error";
                 activity.runOnUiThread(() -> {
@@ -640,9 +684,15 @@ public class ApiTimerManager {
     public static void performHeadlessSync(Context context) {
         SecureKeyStore ks = new SecureKeyStore(context);
         String apiKey = ks.getApiKey();
-        if (apiKey.isEmpty()) return;
+        if (apiKey.isEmpty()) {
+            if (ks.hasMailboxSession()) {
+                MailboxManager.onApiKeyInvalidated(context);
+            }
+            return;
+        }
 
         SharedPreferences prefs = context.getSharedPreferences(PREFS_CACHE, Context.MODE_PRIVATE);
+        boolean authFailed = false;
         try {
             JSONObject timersResp = fetchEndpointStatic("/v1/me/timers", apiKey);
             long serverNow = timersResp.optLong("now", System.currentTimeMillis());
@@ -655,9 +705,18 @@ public class ApiTimerManager {
                     .apply();
 
             scheduleAlarmsStatic(context, prefs, timersResp, offsetMs);
+        } catch (ApiAuthException ae) {
+            authFailed = true;
+            MailboxManager.onApiKeyInvalidated(context);
+            refreshCachedLiveNotifications(context);
         } catch (Exception ignored) {
             refreshCachedLiveNotifications(context);
         } finally {
+            if (!authFailed) {
+                try {
+                    MailboxManager.pollUnreadHeadless(context);
+                } catch (Exception ignored) {}
+            }
             scheduleBackgroundHeartbeat(context);
         }
     }
@@ -689,12 +748,17 @@ public class ApiTimerManager {
                 String raw = sb.toString().trim();
                 if (code == 200 && raw.startsWith("{")) {
                     return new JSONObject(raw);
+                } else if ((code == 401 || code == 403) && raw.startsWith("{")) {
+                    JSONObject errObj = new JSONObject(raw);
+                    throw new ApiAuthException(code, errObj.optString("error", "HTTP " + code));
                 } else if (raw.startsWith("{")) {
                     JSONObject errObj = new JSONObject(raw);
                     throw new Exception(errObj.optString("error", "HTTP " + code));
                 } else {
                     lastErr = new Exception("HTTP " + code);
                 }
+            } catch (ApiAuthException ae) {
+                throw ae;
             } catch (Exception e) {
                 lastErr = e;
             } finally {
@@ -1143,7 +1207,9 @@ public class ApiTimerManager {
                    .setVisibility(Notification.VISIBILITY_PUBLIC);
         }
 
-        nm.notify(NO_HEIST_NOTIF_ID, builder.build());
+        try {
+            nm.notify(NO_HEIST_NOTIF_ID, builder.build());
+        } catch (SecurityException ignored) {}
     }
 
     private static boolean handleTimerEntryStatic(Context context, SharedPreferences prefs, int notifId,
@@ -1292,7 +1358,9 @@ public class ApiTimerManager {
         invokeFrameworkShortCriticalText(builder, etaText);
 
         Notification notification = builder.build();
-        nm.notify(liveNotifId, notification);
+        try {
+            nm.notify(liveNotifId, notification);
+        } catch (SecurityException ignored) {}
     }
 
     private static boolean applyProgressStyleIfAvailable(Context context, Notification.Builder builder,

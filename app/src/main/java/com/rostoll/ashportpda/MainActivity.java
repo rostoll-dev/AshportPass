@@ -86,6 +86,7 @@ public class MainActivity extends Activity {
     private LinearLayout hubView;
     private ScrollView hubScroll;
     private LinearLayout browserView;
+    private View mailboxOverlayView;
 
     private TextView closeToHubBtn;
     private TextView topTitleBox;
@@ -105,7 +106,8 @@ public class MainActivity extends Activity {
     private View timerDashboardView;
     private View scriptsHubCard;
     private View shortcutsHubCard;
-    private View mailboxHubCard;
+    private LinearLayout mailboxHubCard;
+    private TextView mailboxUnreadBadge;
     private View updatesHubCard;
     private View guideHubCard;
     private LinearLayout guideAndUpdatesGroup;
@@ -133,6 +135,37 @@ public class MainActivity extends Activity {
         apiTimerManager = new ApiTimerManager(this);
         autoUpdater = new AutoUpdater(this);
         mailboxManager = new MailboxManager(this, REQ_MAILBOX_FILE);
+        mailboxManager.setHostCallbacks(new MailboxManager.HostCallbacks() {
+            @Override
+            public void onOpenApiKeySetup() {
+                showHub();
+                if (apiTimerManager != null) {
+                    apiTimerManager.showApiKeyModal();
+                }
+            }
+
+            @Override
+            public void onUnreadCountChanged(int unreadCount) {
+                updateMailboxHubCardBadge(unreadCount);
+            }
+
+            @Override
+            public void onVisibilityChanged(boolean visible) {
+                if (apiTimerManager == null) return;
+                if (visible) {
+                    apiTimerManager.stopTicker();
+                } else if (hubView != null && hubView.getVisibility() == View.VISIBLE) {
+                    apiTimerManager.startTicker();
+                }
+            }
+        });
+        apiTimerManager.setOnKeyChangedListener(() -> {
+            if (mailboxManager != null && mailboxManager.isShowing()) {
+                mailboxManager.hide();
+            }
+            updateMailboxHubCardBadge(0);
+        });
+
         quickItemsManager = new QuickItemsManager(this, (itemId, qty, isDrug) -> {
             BrowserTab active = getActiveTab();
             if (active != null && active.webView != null) {
@@ -147,10 +180,13 @@ public class MainActivity extends Activity {
 
         hubView = buildHubScreen();
         browserView = buildBrowserScreen();
+        mailboxOverlayView = mailboxManager.buildOverlayView();
 
         rootContainer.addView(hubView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         rootContainer.addView(browserView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        rootContainer.addView(mailboxOverlayView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         setContentView(rootContainer);
@@ -168,10 +204,44 @@ public class MainActivity extends Activity {
         createNewTab(initialUrl != null ? initialUrl : DEFAULT_URL, true);
         showBrowser();
 
+        final boolean openedMailboxFromIntent = handleMailboxIntent(getIntent(), true);
+
         startOnboardingFlow();
-        rootContainer.postDelayed(() -> {
-            if (tutorialManager != null) tutorialManager.startIfFirstTime();
-        }, 650L);
+        if (!openedMailboxFromIntent) {
+            rootContainer.postDelayed(() -> {
+                if (tutorialManager != null && (mailboxManager == null || !mailboxManager.isShowing())) {
+                    tutorialManager.startIfFirstTime();
+                }
+            }, 650L);
+        }
+    }
+
+    private boolean handleMailboxIntent(Intent intent, boolean postToRoot) {
+        if (intent == null || !intent.getBooleanExtra(TimerAlarmReceiver.EXTRA_OPEN_MAILBOX, false)) {
+            return false;
+        }
+        final int ticketId = intent.getIntExtra(TimerAlarmReceiver.EXTRA_OPEN_TICKET_ID, 0);
+        final boolean openDiscoveries = intent.getBooleanExtra(TimerAlarmReceiver.EXTRA_OPEN_DISCOVERIES, false);
+        intent.removeExtra(TimerAlarmReceiver.EXTRA_OPEN_MAILBOX);
+        intent.removeExtra(TimerAlarmReceiver.EXTRA_OPEN_TICKET_ID);
+        intent.removeExtra(TimerAlarmReceiver.EXTRA_OPEN_DISCOVERIES);
+
+        Runnable openAction = () -> {
+            if (mailboxManager != null) {
+                mailboxManager.openMessageCenter(
+                        getCurrentActiveUrl(),
+                        autoUpdater != null ? autoUpdater.getCurrentVersionName() : "1.7.0",
+                        ticketId,
+                        openDiscoveries
+                );
+            }
+        };
+        if (postToRoot && rootContainer != null) {
+            rootContainer.post(openAction);
+        } else {
+            openAction.run();
+        }
+        return true;
     }
 
     private void setupTutorialManager() {
@@ -201,12 +271,19 @@ public class MainActivity extends Activity {
                 if (quickItemsManager != null) {
                     quickItemsManager.setTourPreview(step != null && step.targetView == quickItemsBarView);
                 }
+                if (mailboxManager != null) {
+                    View previewTarget = mailboxManager.getTourPreviewContainer();
+                    mailboxManager.setTourPreview(step != null && previewTarget != null && step.targetView == previewTarget);
+                }
             }
 
             @Override
             public void onTourDismissed() {
                 if (quickItemsManager != null) {
                     quickItemsManager.setTourPreview(false);
+                }
+                if (mailboxManager != null) {
+                    mailboxManager.setTourPreview(false);
                 }
             }
         });
@@ -215,12 +292,12 @@ public class MainActivity extends Activity {
         tourSteps.add(new TutorialManager.TourStep(
                 false, closeToHubBtn,
                 "Switch to Utilities Hub",
-                "Tap ✕ anytime to open the Ashport Pass Hub for Live Timers, Userscripts, Shortcuts, Mailbox, and App Updates."
+                "Tap ✕ anytime to open the Ashport Pass Hub for Live Timers, Userscripts, Shortcuts, Message Center, and App Updates."
         ));
         tourSteps.add(new TutorialManager.TourStep(
                 false, topTitleBox,
                 "Browser Options & Tools",
-                "Tap the dashed title bar to navigate to any ashport.net URL, copy the link, Find in Page, adjust Zoom, or open User Scripts and Mailbox."
+                "Tap the dashed title bar to navigate to any ashport.net URL, copy the link, Find in Page, adjust Zoom, or open User Scripts and Message Center."
         ));
         tourSteps.add(new TutorialManager.TourStep(
                 false, quickBookmark1,
@@ -230,7 +307,8 @@ public class MainActivity extends Activity {
         tourSteps.add(new TutorialManager.TourStep(
                 false, quickItemsBarView,
                 "⚡ Quick Items Bar (Inventory)",
-                "Open Inventory to see your Quick Items bar above the page. Tap + to pin medical, boosters, or drugs with live counts across all tabs, long-press any chip to set multi-use (1 / 5 / 10 / MAX) or reorder, and toggle Instant Drugs in + Setup."
+                "Open Inventory to see your Quick Items bar above the page. Tap + to pin medical, boosters, or drugs with live counts across all tabs, long-press any chip to set multi-use (1 / 5 / 10 / MAX) or reorder, and toggle Instant Drugs in + Setup.",
+                2
         ));
         tourSteps.add(new TutorialManager.TourStep(
                 false, bottomBar,
@@ -254,8 +332,15 @@ public class MainActivity extends Activity {
         ));
         tourSteps.add(new TutorialManager.TourStep(
                 true, mailboxHubCard,
-                "Feedback & Data Mailbox",
-                "Send suggestions, bug reports, or .json captures straight to Rostoll—auto-filling your cached name/ID without ever sending your API key."
+                "Message Center",
+                "Tap here anytime to open Message Center. An orange badge shows unread replies or ticket updates.",
+                3
+        ));
+        tourSteps.add(new TutorialManager.TourStep(
+                true, mailboxManager.getTourPreviewContainer(),
+                "Tickets & Threaded Chat",
+                "Verify once with your saved 'profile' API key (discarded immediately in memory) to browse My Tickets, open New Tickets with .json/.txt logs, reply on threads, and reopen closed tickets.",
+                3
         ));
         tourSteps.add(new TutorialManager.TourStep(
                 true, guideAndUpdatesGroup,
@@ -508,6 +593,74 @@ public class MainActivity extends Activity {
         linkCardContainer.setBackground(bg);
     }
 
+    private void updateMailboxHubCardBadge(int unreadCount) {
+        if (mailboxHubCard == null || mailboxUnreadBadge == null) return;
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#132738"));
+        bg.setCornerRadius(dp(10));
+        if (unreadCount > 0) {
+            bg.setStroke(dp(2), Color.parseColor("#f2851d"));
+            mailboxUnreadBadge.setText(unreadCount + " NEW");
+            mailboxUnreadBadge.setVisibility(View.VISIBLE);
+        } else {
+            bg.setStroke(dp(2), Color.parseColor("#234156"));
+            mailboxUnreadBadge.setVisibility(View.GONE);
+        }
+        mailboxHubCard.setBackground(bg);
+    }
+
+    private LinearLayout buildMailboxHubCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(14);
+        card.setPadding(pad, pad, pad, pad);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(12);
+        card.setLayoutParams(lp);
+
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView h = new TextView(this);
+        h.setText("📬  Message Center");
+        h.setTextColor(Color.WHITE);
+        h.setTextSize(15f);
+        h.setTypeface(Typeface.DEFAULT_BOLD);
+        topRow.addView(h, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        mailboxUnreadBadge = new TextView(this);
+        mailboxUnreadBadge.setTextColor(Color.WHITE);
+        mailboxUnreadBadge.setTextSize(10f);
+        mailboxUnreadBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        mailboxUnreadBadge.setPadding(dp(8), dp(3), dp(8), dp(3));
+        GradientDrawable pillBg = new GradientDrawable();
+        pillBg.setColor(Color.parseColor("#f2851d"));
+        pillBg.setCornerRadius(dp(12));
+        mailboxUnreadBadge.setBackground(pillBg);
+        mailboxUnreadBadge.setVisibility(View.GONE);
+        topRow.addView(mailboxUnreadBadge);
+        card.addView(topRow);
+
+        TextView s = new TextView(this);
+        s.setText("View your tickets, chat on threads, or send suggestions, bugs & data");
+        s.setTextColor(Color.parseColor("#90a4ae"));
+        s.setTextSize(12f);
+        s.setPadding(0, dp(3), 0, 0);
+        card.addView(s);
+
+        card.setOnClickListener(v -> mailboxManager.openMessageCenter(
+                getCurrentActiveUrl(),
+                autoUpdater != null ? autoUpdater.getCurrentVersionName() : "1.7.0"
+        ));
+
+        mailboxHubCard = card;
+        updateMailboxHubCardBadge(mailboxManager != null ? mailboxManager.getCachedUnreadCount() : 0);
+        return card;
+    }
+
     private LinearLayout buildHubScreen() {
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
@@ -595,16 +748,7 @@ public class MainActivity extends Activity {
         );
         content.addView(shortcutsHubCard);
 
-        mailboxHubCard = makeHubCard(
-                "📬  Feedback & Data Mailbox",
-                "Send suggestions, bug reports, or JSON data directly to Rostoll",
-                "#234156",
-                v -> mailboxManager.showMailboxDialog(
-                        getCurrentActiveUrl(),
-                        autoUpdater != null ? autoUpdater.getCurrentVersionName() : "1.0.0"
-                )
-        );
-        content.addView(mailboxHubCard);
+        content.addView(buildMailboxHubCard());
 
         guideAndUpdatesGroup = new LinearLayout(this);
         guideAndUpdatesGroup.setOrientation(LinearLayout.VERTICAL);
@@ -620,7 +764,7 @@ public class MainActivity extends Activity {
         guideAndUpdatesGroup.addView(guideHubCard);
 
         updatesHubCard = makeHubCard(
-                "⬇  App Updates (v" + (autoUpdater != null ? autoUpdater.getCurrentVersionName() : "1.0.0") + ")",
+                "⬇  App Updates (v" + (autoUpdater != null ? autoUpdater.getCurrentVersionName() : "1.7.0") + ")",
                 "Tap to check GitHub Releases for a newer Ashport Pass APK",
                 "#234156",
                 v -> autoUpdater.checkForUpdates(true)
@@ -978,11 +1122,11 @@ public class MainActivity extends Activity {
             scriptManager.showScriptManagerDialog();
         }));
 
-        panel.addView(makeModalActionButton("📬   Feedback / Send Data", v -> {
+        panel.addView(makeModalActionButton("📬   Message Center", v -> {
             dialog.dismiss();
-            mailboxManager.showMailboxDialog(
+            mailboxManager.openMessageCenter(
                     currentUrl,
-                    autoUpdater != null ? autoUpdater.getCurrentVersionName() : "1.0.0"
+                    autoUpdater != null ? autoUpdater.getCurrentVersionName() : "1.7.0"
             );
         }));
 
@@ -1391,6 +1535,10 @@ public class MainActivity extends Activity {
         browserView.setVisibility(View.GONE);
         hubView.setVisibility(View.VISIBLE);
         apiTimerManager.startTicker();
+        if (mailboxManager != null) {
+            updateMailboxHubCardBadge(mailboxManager.getCachedUnreadCount());
+            mailboxManager.refreshUnreadBadgeAsync(false);
+        }
     }
 
     private void showBrowser() {
@@ -1416,6 +1564,10 @@ public class MainActivity extends Activity {
             tutorialManager.dismissTour(true);
             return;
         }
+        if (mailboxManager != null && mailboxManager.isShowing()) {
+            mailboxManager.handleBackPressed();
+            return;
+        }
         if (browserView.getVisibility() == View.VISIBLE) {
             BrowserTab active = getActiveTab();
             if (active != null && active.webView.canGoBack()) {
@@ -1438,8 +1590,14 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (handleMailboxIntent(intent, false)) {
+            return;
+        }
         String targetUrl = extractUrlFromIntent(intent);
         if (targetUrl != null) {
+            if (mailboxManager != null && mailboxManager.isShowing()) {
+                mailboxManager.hide();
+            }
             showBrowser();
             openUrlSafely(getActiveTab(), targetUrl, false);
         }
@@ -1451,7 +1609,12 @@ public class MainActivity extends Activity {
         updateLinkStatusCardUI(isAshportLinkHandlingEnabled());
         if (autoUpdater != null) autoUpdater.checkForUpdatesIfDue();
         if (scriptManager != null) scriptManager.checkForScriptUpdatesIfDue();
-        if (hubView != null && hubView.getVisibility() == View.VISIBLE) {
+        if (mailboxManager != null) {
+            updateMailboxHubCardBadge(mailboxManager.getCachedUnreadCount());
+            mailboxManager.refreshUnreadBadgeAsync(false);
+        }
+        if (hubView != null && hubView.getVisibility() == View.VISIBLE
+                && (mailboxManager == null || !mailboxManager.isShowing())) {
             apiTimerManager.startTicker();
         }
     }

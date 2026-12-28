@@ -21,6 +21,33 @@ public class SecureKeyStore {
     private static final String PREF_CIPHERTEXT = "api_key_cipher";
     private static final String PREF_IV = "api_key_iv";
 
+    private static final String PREF_MAILBOX_TOKEN_CIPHER = "mailbox_token_cipher";
+    private static final String PREF_MAILBOX_TOKEN_IV = "mailbox_token_iv";
+    private static final String PREF_MAILBOX_ASHPORT_ID = "mailbox_ashport_id";
+    private static final String PREF_MAILBOX_ASHPORT_NAME = "mailbox_ashport_name";
+    private static final String PREF_MAILBOX_FACTION_TAG = "mailbox_faction_tag";
+    private static final String PREF_MAILBOX_IS_ADMIN = "mailbox_is_admin";
+
+    public static class MailboxSession {
+        public final String token;
+        public final int ashportId;
+        public final String ashportName;
+        public final String factionTag;
+        public final boolean isAdmin;
+
+        public MailboxSession(String token, int ashportId, String ashportName, String factionTag, boolean isAdmin) {
+            this.token = token != null ? token : "";
+            this.ashportId = ashportId;
+            this.ashportName = ashportName != null ? ashportName : "";
+            this.factionTag = factionTag != null ? factionTag : "";
+            this.isAdmin = isAdmin;
+        }
+
+        public boolean isValid() {
+            return !token.isEmpty() && ashportId > 0;
+        }
+    }
+
     private final SharedPreferences prefs;
 
     public SecureKeyStore(Context context) {
@@ -54,33 +81,34 @@ public class SecureKeyStore {
         return ((KeyStore.SecretKeyEntry) ks.getEntry(KEY_ALIAS, null)).getSecretKey();
     }
 
-    public void saveApiKey(String plainKey) {
-        if (plainKey == null || plainKey.trim().isEmpty()) {
-            clearApiKey();
+    private void saveEncryptedString(String cipherPrefKey, String ivPrefKey, String plainText) {
+        if (plainText == null || plainText.trim().isEmpty()) {
+            prefs.edit().remove(cipherPrefKey).remove(ivPrefKey).apply();
             return;
         }
+        String clean = plainText.trim();
         try {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, getSecretKey());
             byte[] iv = cipher.getIV();
-            byte[] encrypted = cipher.doFinal(plainKey.trim().getBytes(StandardCharsets.UTF_8));
+            byte[] encrypted = cipher.doFinal(clean.getBytes(StandardCharsets.UTF_8));
 
             prefs.edit()
-                    .putString(PREF_CIPHERTEXT, Base64.encodeToString(encrypted, Base64.NO_WRAP))
-                    .putString(PREF_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
+                    .putString(cipherPrefKey, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                    .putString(ivPrefKey, Base64.encodeToString(iv, Base64.NO_WRAP))
                     .apply();
         } catch (Exception e) {
             // Fallback obfuscation if device KeyStore is unavailable
             prefs.edit()
-                    .putString(PREF_CIPHERTEXT, Base64.encodeToString(plainKey.trim().getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP))
-                    .remove(PREF_IV)
+                    .putString(cipherPrefKey, Base64.encodeToString(clean.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP))
+                    .remove(ivPrefKey)
                     .apply();
         }
     }
 
-    public String getApiKey() {
-        String cipherB64 = prefs.getString(PREF_CIPHERTEXT, null);
-        String ivB64 = prefs.getString(PREF_IV, null);
+    private String readEncryptedString(String cipherPrefKey, String ivPrefKey) {
+        String cipherB64 = prefs.getString(cipherPrefKey, null);
+        String ivB64 = prefs.getString(ivPrefKey, null);
         if (cipherB64 == null) return "";
 
         try {
@@ -98,11 +126,84 @@ public class SecureKeyStore {
         }
     }
 
+    public void saveApiKey(String plainKey) {
+        if (plainKey == null || plainKey.trim().isEmpty()) {
+            clearApiKey();
+            return;
+        }
+        String trimmed = plainKey.trim();
+        String existing = getApiKey();
+        if (!trimmed.equals(existing)) {
+            clearMailboxSession();
+        }
+        saveEncryptedString(PREF_CIPHERTEXT, PREF_IV, trimmed);
+    }
+
+    public String getApiKey() {
+        return readEncryptedString(PREF_CIPHERTEXT, PREF_IV);
+    }
+
     public boolean hasApiKey() {
         return !getApiKey().isEmpty();
     }
 
     public void clearApiKey() {
         prefs.edit().remove(PREF_CIPHERTEXT).remove(PREF_IV).apply();
+        clearMailboxSession();
+    }
+
+    public void saveMailboxSession(String rawToken, int ashportId, String ashportName, String factionTag, boolean isAdmin) {
+        if (rawToken == null || rawToken.trim().isEmpty() || ashportId <= 0) {
+            clearMailboxSession();
+            return;
+        }
+        saveEncryptedString(PREF_MAILBOX_TOKEN_CIPHER, PREF_MAILBOX_TOKEN_IV, rawToken.trim());
+        prefs.edit()
+                .putInt(PREF_MAILBOX_ASHPORT_ID, ashportId)
+                .putString(PREF_MAILBOX_ASHPORT_NAME, ashportName != null ? ashportName.trim() : "")
+                .putString(PREF_MAILBOX_FACTION_TAG, factionTag != null ? factionTag.trim() : "")
+                .putBoolean(PREF_MAILBOX_IS_ADMIN, isAdmin)
+                .apply();
+    }
+
+    public void updateMailboxSessionMeta(String ashportName, String factionTag, boolean isAdmin) {
+        if (!hasMailboxSession()) return;
+        prefs.edit()
+                .putString(PREF_MAILBOX_ASHPORT_NAME, ashportName != null ? ashportName.trim() : "")
+                .putString(PREF_MAILBOX_FACTION_TAG, factionTag != null ? factionTag.trim() : "")
+                .putBoolean(PREF_MAILBOX_IS_ADMIN, isAdmin)
+                .apply();
+    }
+
+    public String getMailboxToken() {
+        return readEncryptedString(PREF_MAILBOX_TOKEN_CIPHER, PREF_MAILBOX_TOKEN_IV);
+    }
+
+    public MailboxSession getMailboxSession() {
+        String token = getMailboxToken();
+        int ashId = prefs.getInt(PREF_MAILBOX_ASHPORT_ID, 0);
+        if (token.isEmpty() || ashId <= 0) return null;
+        return new MailboxSession(
+                token,
+                ashId,
+                prefs.getString(PREF_MAILBOX_ASHPORT_NAME, ""),
+                prefs.getString(PREF_MAILBOX_FACTION_TAG, ""),
+                prefs.getBoolean(PREF_MAILBOX_IS_ADMIN, false)
+        );
+    }
+
+    public boolean hasMailboxSession() {
+        return getMailboxSession() != null;
+    }
+
+    public void clearMailboxSession() {
+        prefs.edit()
+                .remove(PREF_MAILBOX_TOKEN_CIPHER)
+                .remove(PREF_MAILBOX_TOKEN_IV)
+                .remove(PREF_MAILBOX_ASHPORT_ID)
+                .remove(PREF_MAILBOX_ASHPORT_NAME)
+                .remove(PREF_MAILBOX_FACTION_TAG)
+                .remove(PREF_MAILBOX_IS_ADMIN)
+                .apply();
     }
 }
