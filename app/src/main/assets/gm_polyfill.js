@@ -18,7 +18,7 @@
 
     window.GM_info = {
         scriptHandler: "AshportPass",
-        version: "1.5.0",
+        version: "1.6.0",
         script: {}
     };
 
@@ -126,5 +126,91 @@
                 onerror: (err) => reject(err)
             });
         });
+    };
+
+    // --- Native Quick Items Bridge (SPA Route + Passive /api/inventory Observer) ---
+    const USABLE_TYPES = { medical: true, booster: true, drug: true };
+
+    function notifyRoute() {
+        try {
+            if (window.AndroidGMBridge && window.AndroidGMBridge.onRouteChanged) {
+                window.AndroidGMBridge.onRouteChanged(window.location.href);
+            }
+        } catch (_) {}
+    }
+
+    const origPushState = history.pushState;
+    history.pushState = function() {
+        const ret = origPushState.apply(this, arguments);
+        notifyRoute();
+        return ret;
+    };
+    const origReplaceState = history.replaceState;
+    history.replaceState = function() {
+        const ret = origReplaceState.apply(this, arguments);
+        notifyRoute();
+        return ret;
+    };
+    window.addEventListener('popstate', notifyRoute);
+    window.addEventListener('hashchange', notifyRoute);
+    notifyRoute();
+
+    const origFetch = window.fetch;
+    if (typeof origFetch === 'function') {
+        window.fetch = async function(...args) {
+            const res = await origFetch.apply(this, args);
+            try {
+                const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+                if (url.indexOf('/api/inventory') !== -1 && res.ok) {
+                    const clone = res.clone();
+                    const data = await clone.json().catch(() => null);
+                    if (data && Array.isArray(data.items) && window.AndroidGMBridge && window.AndroidGMBridge.onInventoryData) {
+                        const filtered = [];
+                        for (let i = 0; i < data.items.length; i++) {
+                            const it = data.items[i];
+                            if (it && USABLE_TYPES[it.type]) {
+                                filtered.push({
+                                    id: it.id,
+                                    name: it.name,
+                                    type: it.type,
+                                    qty: Number(it.qty) || 0
+                                });
+                            }
+                        }
+                        window.AndroidGMBridge.onInventoryData(JSON.stringify(filtered));
+                    }
+                }
+            } catch (_) {}
+            return res;
+        };
+    }
+
+    window.__ashportUseQuickItem = async function(itemId, qty, isDrug) {
+        try {
+            const payload = isDrug ? { itemId: itemId } : { itemId: itemId, qty: qty };
+            const res = await origFetch('/api/items/use', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'same-origin',
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json().catch(() => ({}));
+            const ok = !!(res.ok && data.ok);
+            const msg = ok
+                ? (data.message || ('Used ' + itemId))
+                : (data.error || data.message || ('Could not use ' + itemId));
+
+            if (window.AndroidGMBridge && window.AndroidGMBridge.onQuickItemResult) {
+                window.AndroidGMBridge.onQuickItemResult(itemId, ok, msg);
+            }
+            if (ok) {
+                // Trigger a fresh /api/inventory read so native counters update immediately
+                window.fetch('/api/inventory', { credentials: 'same-origin' }).catch(() => {});
+            }
+        } catch (e) {
+            if (window.AndroidGMBridge && window.AndroidGMBridge.onQuickItemResult) {
+                window.AndroidGMBridge.onQuickItemResult(itemId, false, 'Network error');
+            }
+        }
     };
 })();

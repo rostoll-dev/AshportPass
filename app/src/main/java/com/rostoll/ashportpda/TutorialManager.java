@@ -26,7 +26,7 @@ import java.util.List;
 
 public class TutorialManager {
     // Bump TOUR_VERSION in future releases when new major features are added
-    private static final int TOUR_VERSION = 1;
+    private static final int TOUR_VERSION = 2;
     private static final String PREFS_NAME = "AshportPDA_AppPrefs";
     private static final String KEY_SEEN_VERSION = "tutorial_seen_version";
 
@@ -34,6 +34,8 @@ public class TutorialManager {
         void showBrowserScreen();
         void showHubScreen();
         void scrollHubToView(View target);
+        default void onStepRendered(TourStep step) {}
+        default void onTourDismissed() {}
     }
 
     public static class TourStep {
@@ -128,6 +130,7 @@ public class TutorialManager {
     public void dismissTour(boolean markSeen) {
         if (markSeen) markTourSeen();
         showing = false;
+        if (navigator != null) navigator.onTourDismissed();
         if (overlayRoot != null) {
             rootContainer.removeView(overlayRoot);
             overlayRoot = null;
@@ -253,6 +256,7 @@ public class TutorialManager {
         } else {
             navigator.showBrowserScreen();
         }
+        navigator.onStepRendered(step);
 
         stepBadgeTv.setText("STEP " + (index + 1) + " OF " + steps.size());
         titleTv.setText(step.title);
@@ -264,7 +268,6 @@ public class TutorialManager {
             navigator.scrollHubToView(step.targetView);
         }
 
-        // Wait briefly for visibility switch & scroll to settle before measuring coordinates
         overlayRoot.postDelayed(() -> {
             if (!showing || overlayRoot == null || spotlightView == null || tooltipCard == null) return;
             positionSpotlightAndCard(step.targetView);
@@ -326,10 +329,11 @@ public class TutorialManager {
         content.setBackgroundColor(Color.parseColor("#162634"));
         scroll.addView(content);
 
-        addCheatSection(content, "🌐 BROWSER & GESTURES", new String[]{
+        addCheatSection(content, "🌐 BROWSER, QUICK ITEMS & GESTURES", new String[]{
                 "• ✕ (Top-left): Switch between the Browser and Utilities Hub.",
                 "• Dashed Title Bar: Opens Options (Go to URL, Copy URL, Find in Page, Zoom —/↻/＋, User Scripts, Mailbox).",
                 "• ☆ / ★ Quick Bookmarks: Tap to jump; long-press either slot to save the current page with a custom emoji.",
+                "• ⚡ Quick Items Bar (Inventory): Appears automatically on /inventory. Tap + to pin medical, boosters, or drugs across all tabs; long-press any chip to set multi-use (1 / 5 / 10 / MAX) or reorder; toggle Instant Drugs in + Setup.",
                 "• Bottom Tab Strip: Tap to switch tabs; long-press any tab to close it.",
                 "• ••• & ⊕: Duplicate/close tabs or open a fresh Ashport tab."
         });

@@ -27,16 +27,28 @@ import java.util.concurrent.Executors;
 
 public class GmBridge {
     private static final String TAG = "AshportPass_JS";
+
+    public interface QuickItemsBridgeListener {
+        void onRouteChanged(String url);
+        void onInventoryData(String itemsJson);
+        void onQuickItemResult(String itemId, boolean ok, String message);
+    }
+
     private final SharedPreferences prefs;
     private final WebView webView;
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final SecureKeyStore secureKeyStore;
     private volatile String currentUrl = "";
+    private volatile QuickItemsBridgeListener quickItemsListener;
 
     public GmBridge(Context context, WebView webView) {
         this.prefs = context.getSharedPreferences("AshportPDA_GMStorage", Context.MODE_PRIVATE);
         this.webView = webView;
         this.secureKeyStore = new SecureKeyStore(context);
+    }
+
+    public void setQuickItemsListener(QuickItemsBridgeListener listener) {
+        this.quickItemsListener = listener;
     }
 
     public void setCurrentUrl(String url) {
@@ -53,6 +65,36 @@ public class GmBridge {
             return "https".equals(scheme) && (host.equals("ashport.net") || host.endsWith(".ashport.net"));
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    @JavascriptInterface
+    public void onRouteChanged(final String url) {
+        if (!isAshportOrigin()) return;
+        if (url != null && url.startsWith("https://ashport.net")) {
+            this.currentUrl = url;
+        }
+        final QuickItemsBridgeListener l = quickItemsListener;
+        if (l != null) {
+            webView.post(() -> l.onRouteChanged(url));
+        }
+    }
+
+    @JavascriptInterface
+    public void onInventoryData(final String itemsJson) {
+        if (!isAshportOrigin()) return;
+        final QuickItemsBridgeListener l = quickItemsListener;
+        if (l != null) {
+            webView.post(() -> l.onInventoryData(itemsJson));
+        }
+    }
+
+    @JavascriptInterface
+    public void onQuickItemResult(final String itemId, final boolean ok, final String message) {
+        if (!isAshportOrigin()) return;
+        final QuickItemsBridgeListener l = quickItemsListener;
+        if (l != null) {
+            webView.post(() -> l.onQuickItemResult(itemId, ok, message));
         }
     }
 

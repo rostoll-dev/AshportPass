@@ -101,12 +101,14 @@ public class MainActivity extends Activity {
     private TextView linkCardSub;
     private LinearLayout linkCardContainer;
 
+    private View quickItemsBarView;
     private View timerDashboardView;
     private View scriptsHubCard;
     private View shortcutsHubCard;
     private View mailboxHubCard;
     private View updatesHubCard;
     private View guideHubCard;
+    private LinearLayout guideAndUpdatesGroup;
 
     private ScriptManager scriptManager;
     private ShortcutManager shortcutManager;
@@ -114,6 +116,7 @@ public class MainActivity extends Activity {
     private AutoUpdater autoUpdater;
     private MailboxManager mailboxManager;
     private TutorialManager tutorialManager;
+    private QuickItemsManager quickItemsManager;
     private String cachedPolyfill = "";
     private ValueCallback<Uri[]> filePathCallback;
 
@@ -130,6 +133,14 @@ public class MainActivity extends Activity {
         apiTimerManager = new ApiTimerManager(this);
         autoUpdater = new AutoUpdater(this);
         mailboxManager = new MailboxManager(this, REQ_MAILBOX_FILE);
+        quickItemsManager = new QuickItemsManager(this, (itemId, qty, isDrug) -> {
+            BrowserTab active = getActiveTab();
+            if (active != null && active.webView != null) {
+                String js = "if (window.__ashportUseQuickItem) window.__ashportUseQuickItem("
+                        + JSONObject.quote(itemId) + ", " + qty + ", " + isDrug + ");";
+                active.webView.evaluateJavascript(js, null);
+            }
+        });
 
         rootContainer = new FrameLayout(this);
         rootContainer.setBackgroundColor(Color.parseColor("#0b1926"));
@@ -184,6 +195,20 @@ public class MainActivity extends Activity {
                     });
                 }
             }
+
+            @Override
+            public void onStepRendered(TutorialManager.TourStep step) {
+                if (quickItemsManager != null) {
+                    quickItemsManager.setTourPreview(step != null && step.targetView == quickItemsBarView);
+                }
+            }
+
+            @Override
+            public void onTourDismissed() {
+                if (quickItemsManager != null) {
+                    quickItemsManager.setTourPreview(false);
+                }
+            }
         });
 
         List<TutorialManager.TourStep> tourSteps = new ArrayList<>();
@@ -201,6 +226,11 @@ public class MainActivity extends Activity {
                 false, quickBookmark1,
                 "Quick Bookmarks (☆)",
                 "Tap ☆ to jump to a saved page. Long-press either bookmark slot to save the current page with your own custom emoji."
+        ));
+        tourSteps.add(new TutorialManager.TourStep(
+                false, quickItemsBarView,
+                "⚡ Quick Items Bar (Inventory)",
+                "Open Inventory to see your Quick Items bar above the page. Tap + to pin medical, boosters, or drugs with live counts across all tabs, long-press any chip to set multi-use (1 / 5 / 10 / MAX) or reorder, and toggle Instant Drugs in + Setup."
         ));
         tourSteps.add(new TutorialManager.TourStep(
                 false, bottomBar,
@@ -228,7 +258,7 @@ public class MainActivity extends Activity {
                 "Send suggestions, bug reports, or .json captures straight to Rostoll—auto-filling your cached name/ID without ever sending your API key."
         ));
         tourSteps.add(new TutorialManager.TourStep(
-                true, guideHubCard,
+                true, guideAndUpdatesGroup,
                 "Updates, Links & Cheat Sheet",
                 "Check GitHub Releases for new APKs, enable Android 'Open by default' for ashport.net links, and reopen this tour or the Cheat Sheet anytime here."
         ));
@@ -576,6 +606,9 @@ public class MainActivity extends Activity {
         );
         content.addView(mailboxHubCard);
 
+        guideAndUpdatesGroup = new LinearLayout(this);
+        guideAndUpdatesGroup.setOrientation(LinearLayout.VERTICAL);
+
         guideHubCard = makeHubCard(
                 "❓  App Guide & Cheat Sheet",
                 "Replay the interactive spotlight tour or view tips & gestures",
@@ -584,7 +617,7 @@ public class MainActivity extends Activity {
                     if (tutorialManager != null) tutorialManager.showGuideMenu();
                 }
         );
-        content.addView(guideHubCard);
+        guideAndUpdatesGroup.addView(guideHubCard);
 
         updatesHubCard = makeHubCard(
                 "⬇  App Updates (v" + (autoUpdater != null ? autoUpdater.getCurrentVersionName() : "1.0.0") + ")",
@@ -592,7 +625,8 @@ public class MainActivity extends Activity {
                 "#234156",
                 v -> autoUpdater.checkForUpdates(true)
         );
-        content.addView(updatesHubCard);
+        guideAndUpdatesGroup.addView(updatesHubCard);
+        content.addView(guideAndUpdatesGroup);
 
         hubScroll.addView(content);
         layout.addView(hubScroll, new LinearLayout.LayoutParams(
@@ -738,6 +772,11 @@ public class MainActivity extends Activity {
         });
         findBar.addView(findClose);
         root.addView(findBar);
+
+        // Native Quick Items Bar (visible only on /inventory*)
+        quickItemsBarView = quickItemsManager.buildBarView();
+        root.addView(quickItemsBarView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         webViewStack = new FrameLayout(this);
         root.addView(webViewStack, new LinearLayout.LayoutParams(
@@ -1032,6 +1071,29 @@ public class MainActivity extends Activity {
 
         GmBridge gmBridge = new GmBridge(this, wv);
         gmBridge.setCurrentUrl(safeUrl);
+        gmBridge.setQuickItemsListener(new GmBridge.QuickItemsBridgeListener() {
+            @Override
+            public void onRouteChanged(String routeUrl) {
+                tab.url = routeUrl;
+                if (getActiveTab() == tab && quickItemsManager != null) {
+                    quickItemsManager.updateVisibilityForUrl(routeUrl);
+                }
+            }
+
+            @Override
+            public void onInventoryData(String itemsJson) {
+                if (quickItemsManager != null) {
+                    quickItemsManager.onInventoryDataReceived(itemsJson);
+                }
+            }
+
+            @Override
+            public void onQuickItemResult(String itemId, boolean ok, String message) {
+                if (quickItemsManager != null) {
+                    quickItemsManager.onQuickItemResult(itemId, ok, message);
+                }
+            }
+        });
         tab.gmBridge = gmBridge;
         wv.addJavascriptInterface(gmBridge, "AndroidGMBridge");
         wv.addJavascriptInterface(gmBridge, "AshportPass");
@@ -1100,6 +1162,9 @@ public class MainActivity extends Activity {
                 super.onPageStarted(view, startedUrl, favicon);
                 tab.url = startedUrl;
                 gmBridge.setCurrentUrl(startedUrl);
+                if (getActiveTab() == tab && quickItemsManager != null) {
+                    quickItemsManager.updateVisibilityForUrl(startedUrl);
+                }
             }
 
             @Override
@@ -1107,6 +1172,9 @@ public class MainActivity extends Activity {
                 super.doUpdateVisitedHistory(view, visitedUrl, isReload);
                 tab.url = visitedUrl;
                 gmBridge.setCurrentUrl(visitedUrl);
+                if (getActiveTab() == tab && quickItemsManager != null) {
+                    quickItemsManager.updateVisibilityForUrl(visitedUrl);
+                }
             }
 
             @Override
@@ -1114,6 +1182,9 @@ public class MainActivity extends Activity {
                 super.onPageFinished(view, loadedUrl);
                 tab.url = loadedUrl;
                 gmBridge.setCurrentUrl(loadedUrl);
+                if (getActiveTab() == tab && quickItemsManager != null) {
+                    quickItemsManager.updateVisibilityForUrl(loadedUrl);
+                }
                 if (apiTimerManager != null) apiTimerManager.syncIfNeededOnActivity(45000L);
                 updateBarsUI();
             }
@@ -1138,6 +1209,9 @@ public class MainActivity extends Activity {
         activeTabIndex = index;
         for (int i = 0; i < tabs.size(); i++) {
             tabs.get(i).webView.setVisibility(i == index ? View.VISIBLE : View.GONE);
+        }
+        if (quickItemsManager != null) {
+            quickItemsManager.updateVisibilityForUrl(getCurrentActiveUrl());
         }
         updateBarsUI();
     }
@@ -1324,6 +1398,9 @@ public class MainActivity extends Activity {
         apiTimerManager.syncIfNeededOnActivity(10000L);
         hubView.setVisibility(View.GONE);
         browserView.setVisibility(View.VISIBLE);
+        if (quickItemsManager != null) {
+            quickItemsManager.updateVisibilityForUrl(getCurrentActiveUrl());
+        }
         updateBarsUI();
     }
 
@@ -1398,6 +1475,9 @@ public class MainActivity extends Activity {
         }
         if (tutorialManager != null) {
             tutorialManager.dismissTour(false);
+        }
+        if (quickItemsManager != null) {
+            quickItemsManager.cleanup();
         }
         super.onDestroy();
     }
